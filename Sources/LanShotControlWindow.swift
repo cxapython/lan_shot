@@ -77,7 +77,7 @@ final class LanShotControlWindow: NSWindow {
         shortcutLabel.stringValue = shortcut.map { "截图快捷键：\($0)" } ?? "可从窗口或菜单栏开始截图"
         permissionLabel.stringValue = permissionGranted ? "屏幕录制权限已开启" : "需要屏幕录制权限"
         helpLabel.stringValue = permissionGranted
-            ? "点击「开始截图」后拖动框选区域。关闭此窗口后，仍可用快捷键或菜单栏取景框截图。"
+            ? "点击「开始截图」后拖动框选区域。日常打开应用可直接框选；自动滚动另需「辅助功能」权限。"
             : "在「隐私与安全性 → 屏幕与系统音频录制」开启「岚截图」。如果没有看到岚截图，点列表下的 ＋，从应用程序添加；按系统提示退出并重新打开。"
         primaryButton.title = permissionGranted ? "开始截图" : "打开系统设置"
     }

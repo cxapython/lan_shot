@@ -13,6 +13,173 @@ func runSelfTest() -> Int32 {
         ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return Array(UnsafeBufferPointer(start: ctx.data!.assumingMemoryBound(to: UInt8.self), count: 4))
     }
+    func testScrollProgress() throws {
+        var progress = ScrollProgress(now: 10)
+        try check(progress.observe(.started(500), now: 10) == .wait, "automatic scrolling waits for the initial frame")
+        try check(progress.observe(.unchanged, now: 10.2) == .scroll, "automatic scrolling sends the first step")
+        try check(progress.observe(.appended(640), now: 10.4) == .wait, "a moving page is allowed to settle before the next step")
+        try check(progress.observe(.unchanged, now: 10.6) == .scroll, "automatic scrolling continues after a successful stitch")
+        try check(progress.observe(.unchanged, now: 11.0) == .scroll, "one stationary probe is not treated as the bottom")
+        try check(progress.observe(.unchanged, now: 11.4) == .scroll, "two stationary probes are not treated as the bottom")
+        try check(progress.observe(.unchanged, now: 11.8) == .finish, "the bottom opens a preview after three stationary probes")
+        var lost = ScrollProgress(now: 0)
+        try check(lost.observe(.noOverlap, now: 0.2) == .wait, "transient mismatches can settle without stopping")
+        try check(lost.observe(.noOverlap, now: 0.5) == .manual, "persistent mismatch pauses rather than creating an incomplete seam")
+        try check(lost.observe(.limit, now: 0.6) == .finish, "reaching the size cap immediately finalizes the long capture")
+    }
+    func testScrollStitching() throws {
+        let width = 360, pageHeight = 1_500, viewport = 260
+        let context = bitmap(width, pageHeight)!
+        context.setFillColor(gray(0.97)); context.fill(CGRect(x: 0, y: 0, width: width, height: pageHeight))
+        // Mimic a light page with irregular text-like lines, small gaps and full-width section breaks.
+        var seed: UInt64 = 42
+        func random(_ modulus: Int) -> Int {
+            seed = seed &* 6364136223846793005 &+ 1
+            return Int((seed >> 32) % UInt64(modulus))
+        }
+        func gray(_ white: CGFloat) -> CGColor { CGColor(red: white, green: white, blue: white, alpha: 1) }
+        var y = 6
+        while y < pageHeight - 10 {
+            let x = 10 + random(46)
+            context.setFillColor(gray(CGFloat(random(40)) / 100))
+            context.fill(CGRect(x: x, y: pageHeight - y - 7, width: 55 + random(220), height: 3 + random(5)))
+            y += 10 + random(16)
+        }
+        let page = context.makeImage()!
+        func frame(_ offset: Int) -> CGImage {
+            page.cropping(to: CGRect(x: 0, y: offset, width: width, height: viewport))!
+        }
+        var failure: Error?
+        var completed = false
+        Task { @MainActor in
+            do {
+                let stitcher = ScrollStitcher()
+                let start = await stitcher.add(frame(0))
+                try check(start == .started(viewport), "first scroll frame starts a result")
+                let repeated = await stitcher.add(frame(0))
+                try check(repeated == .unchanged, "stationary scroll frame does not duplicate pixels")
+                let step1 = await stitcher.add(frame(42))
+                try check(step1 == .appended(viewport + 42), "scroll joins the first overlap at an exact pixel")
+                let back = await stitcher.add(frame(19))
+                try check(back == .backward, "scroll up does not append to the result")
+                let lost = await stitcher.add(frame(1040))
+                try check(lost == .noOverlap, "a jump with no matching overlap is rejected")
+                let step2 = await stitcher.add(frame(166))
+                try check(step2 == .appended(viewport + 166), "capture resumes from the last successful frame after a gap")
+                let step3 = await stitcher.add(frame(181))
+                try check(step3 == .appended(viewport + 181), "a smaller subsequent movement is appended correctly")
+                let wrongSize = await stitcher.add(page.cropping(to: CGRect(x: 0, y: 0, width: width - 10, height: viewport))!)
+                try check(wrongSize == .noOverlap, "unexpected frame dimensions do not corrupt the result")
+                guard let image = await stitcher.image() else { throw Failure(message: "scroll capture renders stitched strips") }
+                let expected = page.cropping(to: CGRect(x: 0, y: 0, width: width, height: viewport + 181))!
+                try check(image.width == expected.width && image.height == expected.height && png(image) == png(expected),
+                          "stitched result matches original page exactly, with no missing or duplicate rows")
+                let limited = ScrollStitcher(pixelBudget: width * (viewport + 30))
+                _ = await limited.add(frame(0))
+                let limit = await limited.add(frame(42))
+                let partial = await limited.image()
+                try check(limit == .limit && partial?.height == viewport, "length limit preserves the accepted image")
+            } catch { failure = error }
+            completed = true
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + 12
+        while !completed && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        try check(completed, "scroll stitching does not stall the main actor")
+        if let failure { throw failure }
+    }
+
+    func testRecognition() throws {
+        let canvas = CGRect(x: 0, y: 0, width: 810, height: 180)
+        let bg = bitmap(Int(canvas.width), Int(canvas.height))!
+        bg.setFillColor(NSColor.white.cgColor); bg.fill(canvas)
+        let fixture = Shot(image: bg.makeImage()!, size: canvas.size)
+        let origin = CGPoint(x: 35, y: 38)
+        let fixtureText = Mark(tool: .text, start: origin, end: origin, color: .black, width: 13, text: "APPLE VISION 4729")
+        let image = fixture.rendered(canvas, marks: [fixtureText])!
+        var recognition: Result<String, Error>?
+        LanShotTextRecognition.recognizeInBackground(image) { recognition = $0 }
+        let deadline = ProcessInfo.processInfo.systemUptime + 15
+        while recognition == nil && ProcessInfo.processInfo.systemUptime < deadline {
+            RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.02))
+        }
+        guard let recognition else { throw Failure(message: "background OCR returns to the main actor") }
+        let recognized = try recognition.get()
+        try check(recognized.contains("APPLE") && recognized.contains("4729"), "Apple Vision recognizes local fixture text")
+
+        let clipboard = NSPasteboard.withUniqueName()
+        defer { clipboard.releaseGlobally() }
+        _ = clipboard.setString("保留原剪贴板", forType: .string)
+        try check(LanShotTextRecognition.copyResult(.success(""), to: clipboard) == "没有识别到文字"
+                  && clipboard.string(forType: .string) == "保留原剪贴板", "one-click OCR leaves clipboard untouched on empty result")
+        try check(LanShotTextRecognition.copyResult(.failure(Failure(message: "test error")), to: clipboard) == "文字识别失败"
+                  && clipboard.string(forType: .string) == "保留原剪贴板", "one-click OCR leaves clipboard untouched on failure")
+        try check(LanShotTextRecognition.copyResult(recognition, to: clipboard) == "识别的文字已复制"
+                  && clipboard.string(forType: .string) == recognized, "one-click OCR copies the full Vision result without a window")
+        clipboard.clearContents()
+        _ = clipboard.setString("保留原剪贴板", forType: .string)
+        let window = LanShotRecognitionPanel(visibleFrame: CGRect(x: 0, y: 0, width: 900, height: 650), pasteboard: clipboard)
+        defer { window.close() }
+        func descendants(_ view: NSView) -> [NSView] { [view] + view.subviews.flatMap(descendants) }
+        let views = descendants(window.contentView!)
+        guard let textView = views.compactMap({ $0 as? NSTextView }).first else { throw Failure(message: "OCR panel has selectable text view") }
+        let buttons = views.compactMap { $0 as? NSButton }
+        guard let selectAll = buttons.first(where: { $0.title == "全选" }),
+              let copySelected = buttons.first(where: { $0.title == "复制选中" }),
+              let copyAll = buttons.first(where: { $0.title == "复制全部" }) else { throw Failure(message: "OCR panel actions") }
+        try check(!copySelected.isEnabled && !copyAll.isEnabled, "OCR actions are disabled while reading")
+        let translationButton = buttons.first(where: { $0.title == "翻译…" })
+        var translationInput: String?
+        window.onTranslate = { translationInput = $0 }
+        if #available(macOS 15.0, *) {
+            try check(translationButton?.isEnabled == false, "OCR translation waits for recognized text")
+            try check(TranslationTarget.suggested(for: "请把这个页面的内容翻译成英文。") == .english,
+                      "Chinese OCR defaults to English translation")
+            try check(TranslationTarget.suggested(for: "This paragraph is written in English.") == .chinese,
+                      "foreign OCR defaults to simplified Chinese translation")
+            let autoRecognized = try LanShotTextRecognition.recognize(image, autoDetectLanguage: true)
+            try check(autoRecognized.contains("APPLE") && autoRecognized.contains("4729"), "translation OCR reads text with automatic language detection")
+        }
+        let result = "识别结果 Apple Vision\n第二行"
+        window.display(.success(result))
+        window.contentView!.layoutSubtreeIfNeeded()
+        try check(!textView.isEditable && textView.isSelectable && textView.string == result, "OCR result is read-only selectable text")
+        try check(clipboard.string(forType: .string) == "保留原剪贴板" && !copySelected.isEnabled && copyAll.isEnabled, "recognition does not overwrite clipboard or preselect text")
+        let offset = (result as NSString).range(of: "Apple").location + 1
+        let word = textView.selectionRange(forProposedRange: NSRange(location: offset, length: 0), granularity: .selectByWord)
+        try check((result as NSString).substring(with: word) == "Apple", "native word selection expands to word boundaries")
+        textView.setSelectedRange(word)
+        if #available(macOS 15.0, *) {
+            try check(translationButton?.isEnabled == true, "recognized text enables translation")
+            translationButton?.performClick(nil)
+            try check(translationInput == "Apple", "OCR translation uses only the selected word")
+            textView.setSelectedRange(NSRange(location: 0, length: 0))
+            translationButton?.performClick(nil)
+            try check(translationInput == result, "OCR translation uses the full result if nothing is selected")
+            textView.setSelectedRange(word)
+        }
+        try check(copySelected.isEnabled, "selecting a word enables partial copy")
+        copySelected.performClick(nil)
+        try check(clipboard.string(forType: .string) == "Apple", "copies only the selected word")
+        let phrase = (result as NSString).range(of: "结果 Apple Vision")
+        textView.setSelectedRange(phrase)
+        textView.copy(nil)
+        try check(clipboard.string(forType: .string) == "结果 Apple Vision", "native Copy handles mixed-language selections")
+        selectAll.performClick(nil)
+        try check(textView.selectedRange().length == (result as NSString).length, "select all chooses the entire result")
+        textView.setSelectedRange(.init(location: 0, length: 0))
+        copyAll.performClick(nil)
+        try check(clipboard.string(forType: .string) == result, "copy all works with nothing selected")
+        if let preview = ProcessInfo.processInfo.environment["LANSHOT_TEST_OCR_PREVIEW"], let content = window.contentView,
+           let rep = content.bitmapImageRepForCachingDisplay(in: content.bounds) {
+            textView.setSelectedRange(word)
+            content.cacheDisplay(in: content.bounds, to: rep)
+            try rep.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: preview))
+        }
+        window.display(.success(""))
+        try check(!copySelected.isEnabled && !copyAll.isEnabled && clipboard.string(forType: .string) == result, "empty recognition leaves clipboard untouched")
+    }
     func test() throws {
         let ctx = bitmap(320, 240)!
         let red = NSColor(srgbRed: 1, green: 0, blue: 0, alpha: 1)
@@ -24,21 +191,40 @@ func runSelfTest() -> Int32 {
         let shot = Shot(image: ctx.makeImage()!, size: CGSize(width: 160, height: 120))
         let crop = CGRect(x: 10, y: 10, width: 80, height: 90)
         try check(shot.pixels(CGRect(x: -1, y: 1.25, width: 21.3, height: 50.1)) == CGRect(x: 0, y: 2, width: 41, height: 101), "Retina crop rounding and clipping")
-        let original = shot.rendered(crop, marks: [], mosaic: nil)!
+        let original = shot.rendered(crop, marks: [])!
         try check(original.width == 160 && original.height == 180, "Retina dimensions")
         try check(pixel(original, x: 5, y: 10) == [255, 0, 0, 255], "top-left crop orientation")
         try check(pixel(original, x: 5, y: 175) == [0, 0, 255, 255], "bottom crop orientation")
         let box = Mark(tool: .rectangle, start: .init(x: 20, y: 20), end: .init(x: 65, y: 75), color: green, width: 3)
         let text = Mark(tool: .text, start: .init(x: 24, y: 24), end: .init(x: 24, y: 24), color: green, width: 3, text: "文字 ABC")
-        let painted = shot.rendered(crop, marks: [box, text], mosaic: nil)!
+        let painted = shot.rendered(crop, marks: [box, text])!
         try check(pixel(painted, x: 40, y: 20) == [0, 255, 0, 255], "annotation orientation and offset")
         try check(pixel(painted, x: 5, y: 10) == [255, 0, 0, 255], "painted background orientation")
-        let boxed = shot.rendered(crop, marks: [box], mosaic: nil)!
+        let boxed = shot.rendered(crop, marks: [box])!
         try check(png(boxed) != png(painted), "CoreText draws glyphs")
         let moz = Mark(tool: .mosaic, start: .init(x: 15, y: 35), end: .init(x: 60, y: 80), color: green, width: 3)
-        let obscured = shot.rendered(crop, marks: [moz], mosaic: shot.mosaicImage())!
+        let obscured = shot.rendered(crop, marks: [moz])!
         try check(pixel(obscured, x: 6, y: 100) == pixel(original, x: 6, y: 100), "mosaic does not affect outside selection")
         try check(pixel(obscured, x: 30, y: 78) != pixel(original, x: 30, y: 78), "mosaic smooths and then pixelates")
+        let textures = MosaicTextures(shot: shot)
+        let fine = textures.texture(.init(style: .pixelate, strength: .fine))!
+        let coarse = textures.texture(.init(style: .pixelate, strength: .coarse))!
+        try check(fine.width > coarse.width, "pixelate strength changes block size")
+        let startBrush = CGPoint(x: 20, y: 47), endBrush = CGPoint(x: 75, y: 47)
+        var blurBrush = Mark(tool: .mosaic, start: startBrush, end: endBrush, color: green, width: 3,
+                             points: [startBrush, endBrush],
+                             mosaicOptions: MosaicOptions(pattern: .init(style: .blur, strength: .coarse), area: .brush, brush: .small))
+        let narrowBlur = shot.rendered(crop, marks: [blurBrush], textures: textures)!
+        blurBrush.mosaicOptions.brush = .large
+        let wideBlur = shot.rendered(crop, marks: [blurBrush], textures: textures)!
+        try check(pixel(narrowBlur, x: 80, y: 98) == pixel(original, x: 80, y: 98), "small brush leaves nearby pixels intact")
+        try check(pixel(wideBlur, x: 80, y: 98) != pixel(original, x: 80, y: 98), "large brush blurs a wider band along the path")
+        try check(pixel(wideBlur, x: 140, y: 150) == pixel(original, x: 140, y: 150), "blur remains inside brush mask")
+        blurBrush.start = CGPoint(x: 50, y: 60); blurBrush.end = blurBrush.start
+        blurBrush.points = [blurBrush.start]
+        let dot = shot.rendered(crop, marks: [blurBrush], textures: textures)!
+        try check(pixel(dot, x: 80, y: 98) != pixel(original, x: 80, y: 98), "single click applies a round brush mask")
+        try check(pixel(dot, x: 8, y: 98) == pixel(original, x: 8, y: 98), "brush click does not affect a distant pixel")
         let encoded = png(painted)!
         let source = CGImageSourceCreateWithData(encoded as CFData, nil)!
         let decoded = CGImageSourceCreateImageAtIndex(source, 0, nil)!
@@ -70,8 +256,53 @@ func runSelfTest() -> Int32 {
         let resizeCorner = CGPoint(x: win.minX, y: win.minY)
         try check(view.selectionCursor(at: center) === NSCursor.openHand, "move tool cursor")
         try check(view.selectionCursor(at: resizeCorner) === LanShotToolCursors.diagonalNWSE, "diagonal resize cursor")
-        let tools = (border.subviews.first as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton } ?? []
-        try check(tools.count >= 7, "annotation toolbar buttons available")
+        let tools = (border.subviews.first as? NSStackView)?.arrangedSubviews.compactMap { $0 as? ToolbarHintButton } ?? []
+        try check(tools.count >= 7 && tools.allSatisfy { !$0.hint.isEmpty && $0.toolTip == nil },
+                  "each icon has a custom hint with no native tooltip")
+        guard let hint = view.subviews.compactMap({ $0 as? ToolbarHintView }).first else {
+            throw Failure(message: "toolbar hover hint view exists")
+        }
+        try check(hint.isHidden, "hints appear only on hover")
+        let hoverEvent = mouse(.mouseMoved, center)
+        tools[0].mouseEntered(with: hoverEvent)
+        try check(!hint.isHidden && hint.frame.minY > border.frame.maxY && view.bounds.contains(hint.frame),
+                  "hover hint is below the toolbar and stays on-screen")
+        try check(hint.hitTest(hint.frame.origin) == nil, "hover hints do not consume clicks")
+        tools[0].mouseExited(with: hoverEvent)
+        try check(hint.isHidden, "leaving the hovered button hides its hint")
+        guard let quickOCRIndex = tools.firstIndex(where: { $0.hint == "提取文本并复制" }),
+              let selectOCRIndex = tools.firstIndex(where: { $0.hint == "提取文本并选取" }) else {
+            throw Failure(message: "both OCR toolbar buttons are present")
+        }
+        try check(selectOCRIndex == quickOCRIndex + 1, "selectable OCR is next to the one-click OCR button")
+        var ocrActions = [OutputAction]()
+        session.onFinish = { _, action in ocrActions.append(action) }
+        tools[quickOCRIndex].performClick(nil)
+        tools[selectOCRIndex].performClick(nil)
+        try check(ocrActions == [.recognizeAndCopy, .recognizeAndSelect], "OCR buttons dispatch separate copy and selection actions")
+        guard let scroll = tools.first(where: { $0.hint.hasPrefix("滚动截图") }) else {
+            throw Failure(message: "scroll capture toolbar button is present")
+        }
+        var scrollStarted = false
+        session.onFinish = { _, action in scrollStarted = action == .scroll }
+        try check(scroll.isEnabled, "scroll capture is available when the selection is tall enough")
+        scroll.performClick(nil)
+        try check(scrollStarted, "scroll toolbar button dispatches scroll capture")
+        view.select(CGRect(x: 90, y: 80, width: 280, height: 80))
+        try check(!scroll.isEnabled, "scroll capture cannot start with a short selection")
+        view.select(win)
+        guard let translate = tools.first(where: { $0.hint.hasPrefix("翻译") }) else {
+            throw Failure(message: "translation toolbar button is present")
+        }
+        if #available(macOS 15.0, *) {
+            var translating = false
+            session.onFinish = { _, action in translating = action == .translate }
+            translate.performClick(nil)
+            try check(translating, "translation toolbar button dispatches automatic translation")
+        } else {
+            try check(!translate.isEnabled, "system translation is not offered on macOS 14")
+        }
+        session.onFinish = nil
         tools[2].performClick(nil)
         let ellipseCursor = view.selectionCursor(at: center)
         view.keyDown(with: key("4", 21))
@@ -87,6 +318,76 @@ func runSelfTest() -> Int32 {
         try check(view.marks.count == 1 && view.marks[0].tool == .arrow, "key selects annotation tool and drag draws arrow")
         try check(view.performKeyEquivalent(with: key("z", 6, flags: .command)) && view.marks.isEmpty, "undo shortcut")
         try check(view.performKeyEquivalent(with: key("z", 6, flags: [.command, .shift])) && view.marks.count == 1, "redo shortcut")
+        try check(Tool.allCases[5] == .mosaic && Tool.allCases[6] == .text, "mosaic is immediately left of text")
+        let textAt = CGPoint(x: 190, y: 225)
+        tools[6].performClick(nil)
+        view.mouseDown(with: mouse(.leftMouseDown, textAt)); view.mouseUp(with: mouse(.leftMouseUp, textAt))
+        guard let entry = view.subviews.compactMap({ $0 as? NSTextField }).first else { throw Failure(message: "text field opens") }
+        if let editor = entry.currentEditor() { editor.string = "拖动文字 ABC" }
+        else { entry.stringValue = "拖动文字 ABC" }
+        tools[0].performClick(nil)  // Switching tools commits the input even without Enter.
+        try check(view.marks.count == 2 && view.marks.last?.text == "拖动文字 ABC", "move button commits text input")
+        func dragMouse(from start: CGPoint, to end: CGPoint) {
+            view.mouseDown(with: mouse(.leftMouseDown, start))
+            view.mouseDragged(with: mouse(.leftMouseDragged, end))
+            view.mouseUp(with: mouse(.leftMouseUp, end))
+        }
+        let clickedText = CGPoint(x: textAt.x + 4, y: textAt.y + 10)
+        let movedText = CGPoint(x: 250, y: 250)
+        dragMouse(from: clickedText, to: CGPoint(x: movedText.x + 4, y: movedText.y + 10))
+        try check(view.selection == win && view.marks.last?.start == movedText && view.marks[0].start == start, "drag moves text without moving crop or other marks")
+        try check(view.performKeyEquivalent(with: key("z", 6, flags: .command)) && view.marks.last?.start == textAt, "undo text move")
+        try check(view.performKeyEquivalent(with: key("z", 6, flags: [.command, .shift])) && view.marks.last?.start == movedText, "redo text move")
+        dragMouse(from: CGPoint(x: 430, y: 300), to: CGPoint(x: 450, y: 305))
+        try check(view.selection == win.offsetBy(dx: 20, dy: 5) && view.marks.last?.start == CGPoint(x: 270, y: 255), "empty-space drag moves crop and annotations")
+        _ = view.performKeyEquivalent(with: key("z", 6, flags: .command))
+        try check(view.marks.last?.start == CGPoint(x: 210, y: 230), "undo move preserves crop translation")
+        _ = view.performKeyEquivalent(with: key("z", 6, flags: .command))
+        try check(view.marks.count == 1, "second undo removes text")
+        _ = view.performKeyEquivalent(with: key("z", 6, flags: [.command, .shift]))
+        _ = view.performKeyEquivalent(with: key("z", 6, flags: [.command, .shift]))
+        try check(view.marks.last?.start == CGPoint(x: 270, y: 255), "redo restores text and text move at translated crop")
+        dragMouse(from: CGPoint(x: 274, y: 265), to: CGPoint(x: 810, y: 580))
+        try check(view.marks.last?.textBounds?.maxX == view.selection?.maxX && view.marks.last?.textBounds?.maxY == view.selection?.maxY, "text drag is clamped to crop")
+        tools[5].performClick(nil)
+        guard let optionsPanel = view.subviews.compactMap({ $0 as? MosaicOptionsView }).first else { throw Failure(message: "mosaic options installed") }
+        try check(!optionsPanel.isHidden && !optionsPanel.frame.isEmpty && !optionsPanel.frame.intersects(border.frame), "mosaic button reveals non-overlapping options bar")
+        func segments(in view: NSView) -> [NSSegmentedControl] {
+            if let control = view as? NSSegmentedControl { return [control] }
+            return view.subviews.flatMap { segments(in: $0) }
+        }
+        let controls = segments(in: optionsPanel)
+        try check(controls.count == 4 && !controls[2].isEnabled, "mosaic range control is disabled in rectangle mode")
+        func chooseSegment(_ control: NSSegmentedControl, _ index: Int) {
+            control.selectedSegment = index
+            _ = control.sendAction(control.action, to: control.target)
+        }
+        let countBeforeMosaic = view.marks.count
+        dragMouse(from: CGPoint(x: 160, y: 155), to: CGPoint(x: 230, y: 190))
+        try check(view.marks.count == countBeforeMosaic + 1 && view.marks.last?.mosaicOptions == MosaicOptions(), "default mosaic applies to dragged rectangle")
+        chooseSegment(controls[1], 1)
+        try check(controls[2].isEnabled, "brush width becomes editable in brush mode")
+        chooseSegment(controls[0], 1); chooseSegment(controls[2], 2); chooseSegment(controls[3], 2)
+        let brushPoint = CGPoint(x: 260, y: 185)
+        dragMouse(from: brushPoint, to: CGPoint(x: 345, y: 205))
+        let applied = view.marks.last!
+        let chosenOptions = MosaicOptions(pattern: .init(style: .blur, strength: .coarse), area: .brush, brush: .large)
+        try check(applied.mosaicOptions == chosenOptions && applied.points.count == 2, "brush stroke records its own style, strength, and footprint")
+        try check(view.marks[countBeforeMosaic].mosaicOptions == MosaicOptions(), "later settings do not change earlier mosaic")
+        let prior = view.marks.count
+        view.mouseDown(with: mouse(.leftMouseDown, brushPoint)); view.mouseUp(with: mouse(.leftMouseUp, brushPoint))
+        try check(view.marks.count == prior + 1 && view.marks.last?.points.count == 1, "click adds one mosaic brush dot")
+        try check(view.performKeyEquivalent(with: key("z", 6, flags: .command)) && view.marks.count == prior, "undo removes only the most recent brush stroke")
+        tools[0].performClick(nil)
+        try check(optionsPanel.isHidden, "leaving mosaic hides options")
+        tools[5].performClick(nil)
+        try check(!optionsPanel.isHidden && controls[0].selectedSegment == 1 && controls[1].selectedSegment == 1 && controls[2].selectedSegment == 2, "returning to mosaic keeps current preferences")
+        view.select(view.bounds)
+        tools[0].mouseEntered(with: hoverEvent)
+        try check(!hint.isHidden && view.bounds.contains(hint.frame) && !hint.frame.intersects(optionsPanel.frame)
+                  && hint.frame.minY > border.frame.maxY, "full-screen hint clears the toolbar and mosaic options")
+        tools[0].mouseExited(with: hoverEvent)
+        view.select(win)
         var copied = false
         session.onFinish = { _, action in copied = action == .copy }
         view.keyDown(with: key("\r", 36))
@@ -99,7 +400,8 @@ func runSelfTest() -> Int32 {
         try check(view.selection == full, "F selects whole display")
         if let url = ProcessInfo.processInfo.environment["LANSHOT_TEST_PREVIEW"] {
             view.select(CGRect(x: 196, y: 122, width: 572, height: 330))
-            view.keyDown(with: key("4", 21))
+            let showMosaic = ProcessInfo.processInfo.environment["LANSHOT_TEST_MOSAIC_PREVIEW"] != nil
+            view.keyDown(with: showMosaic ? key("6", 22) : key("4", 21))
             view.mouseDown(with: mouse(.leftMouseDown, CGPoint(x: 240, y: 190)))
             view.mouseUp(with: mouse(.leftMouseUp, CGPoint(x: 490, y: 268)))
             view.layoutSubtreeIfNeeded()
@@ -110,7 +412,7 @@ func runSelfTest() -> Int32 {
             }
         }
     }
-    do { try test(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic, PNG, selection, toolbar, tool cursors, undo/redo and export dispatch"); return 0 }
+    do { try test(); try testRecognition(); try testScrollProgress(); try testScrollStitching(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic styles/masks/ranges, PNG, selection, toolbar, tool cursors, text dragging, undo/redo, export dispatch, Vision OCR, one-click copy, selective copying, scrolling stitches, automatic stop, hover hints and translation dispatch"); return 0 }
     catch let failure as Failure { print("FAIL: \(failure.message)"); return 1 }
     catch { print("FAIL: \(error)"); return 1 }
 }

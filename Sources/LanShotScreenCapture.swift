@@ -6,6 +6,14 @@ struct DisplayShot {
     let frame: CGRect  // AppKit global coordinates, bottom-left origin.
     let shot: Shot
     let windows: [CGRect]  // Window Server rectangles relative to this display, top-left origin.
+    let displayID: CGDirectDisplayID?
+
+    init(frame: CGRect, shot: Shot, windows: [CGRect], displayID: CGDirectDisplayID? = nil) {
+        self.frame = frame
+        self.shot = shot
+        self.windows = windows
+        self.displayID = displayID
+    }
 }
 
 @MainActor
@@ -40,13 +48,36 @@ struct ScreenGrabber {
                     let r = rect.offsetBy(dx: -origin.x, dy: -origin.y).intersection(localBounds)
                     return r.isNull || r.width < 16 || r.height < 16 ? nil : r
                 }
-                result.append(DisplayShot(frame: frame, shot: Shot(image: image, size: frame.size), windows: localWindows))
+                result.append(DisplayShot(frame: frame, shot: Shot(image: image, size: frame.size), windows: localWindows, displayID: id))
             } catch { lastError = error }
         }
         if result.isEmpty {
             throw lastError ?? NSError(domain: "LanShot", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可截图的显示器。"])
         }
         return result
+    }
+
+    static func rollingCapture(displayID: CGDirectDisplayID, rectangle: CGRect, pixels: CGRect) async throws -> RollingScreenCapture {
+        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        guard let display = content.displays.first(where: { $0.displayID == displayID }) else {
+            throw NSError(domain: "LanShot", code: 2, userInfo: [NSLocalizedDescriptionKey: "找不到选区所在的屏幕。"])
+        }
+        let excluded = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        let filter: SCContentFilter
+        if excluded.isEmpty {
+            // Own panels may be the only visible windows for this app in an accessory session.
+            let own = content.windows.filter { $0.owningApplication?.processID == ProcessInfo.processInfo.processIdentifier }
+            filter = SCContentFilter(display: display, excludingWindows: own)
+        } else {
+            filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+        }
+        let configuration = SCStreamConfiguration()
+        configuration.sourceRect = rectangle
+        configuration.width = Int(pixels.width)
+        configuration.height = Int(pixels.height)
+        configuration.captureResolution = .best
+        configuration.showsCursor = false
+        return RollingScreenCapture(filter: filter, configuration: configuration)
     }
 
     private static func windowFrames() -> [CGRect] {
@@ -61,5 +92,15 @@ struct ScreenGrabber {
                   rectangle.width > 30, rectangle.height > 25 else { return nil }
             return rectangle
         }
+    }
+}
+
+@MainActor
+struct RollingScreenCapture {
+    let filter: SCContentFilter
+    let configuration: SCStreamConfiguration
+
+    func frame() async throws -> CGImage {
+        try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
     }
 }

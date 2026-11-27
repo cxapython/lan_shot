@@ -7,7 +7,7 @@ protocol CanvasActions: AnyObject {
     func finish(_ canvas: CaptureCanvas, as action: OutputAction)
 }
 
-enum OutputAction { case copy, save, pin, ocr, cancel }
+enum OutputAction: Int { case copy, save, pin, recognizeAndCopy, recognizeAndSelect, translate, scroll, cancel }
 
 final class CaptureWindow: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -18,20 +18,34 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     private enum Drag {
         case new(CGPoint, CGRect?)
         case move(CGPoint, CGRect)
+        case moveText(CGPoint, index: Int, bounds: CGRect, delta: CGPoint)
         case resize(CGPoint, CGRect, ResizeEdges)
         case annotation(Mark)
     }
 
+    private enum Edit {
+        case add(Mark)
+        case moveText(index: Int, delta: CGPoint)
+
+        func translated(dx: CGFloat, dy: CGFloat) -> Self {
+            if case let .add(mark) = self { return .add(mark.translated(dx: dx, dy: dy)) }
+            return self
+        }
+    }
+
     weak var actions: CanvasActions?
     let display: DisplayShot
-    var blocked = false { didSet { needsDisplay = true } }
+    var blocked = false { didSet { if blocked { hoveredButton = nil }; updateToolbarHint(); needsDisplay = true } }
     private(set) var selection: CGRect?
     private(set) var marks = [Mark]()
-    private var redoStack = [Mark]()
+    private var undoStack = [Edit]()
+    private var redoStack = [Edit]()
     private var draft: CGRect?
     private var hover: CGPoint?
     private var drag: Drag?
-    private var mosaic: CGImage?
+    private lazy var mosaicTextures = MosaicTextures(shot: display.shot)
+    private var mosaicOptions = MosaicOptions()
+    private let mosaicPanel = MosaicOptionsView()
     private var textField: NSTextField?
     private var textStart: CGPoint?
     private var tool: Tool = .select
@@ -45,11 +59,14 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     ]
     private let bar = NSView()
     private let strip = NSStackView()
+    private let toolbarHint = ToolbarHintView()
+    private weak var hoveredButton: ToolbarHintButton?
     private var tools = [Tool: NSButton]()
     private var colorButtons = [NSButton]()
-    private var widthButton: NSButton!
+    private var widthButton: ToolbarHintButton!
     private var undoButton: NSButton!
     private var redoButton: NSButton!
+    private var scrollButton: NSButton!
     private var tracking: NSTrackingArea?
 
     override var isFlipped: Bool { true }
@@ -60,6 +77,16 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         self.display = display
         super.init(frame: display.shot.canvas)
         setupToolbar()
+        mosaicPanel.isHidden = true
+        addSubview(mosaicPanel, positioned: .above, relativeTo: bar)
+        addSubview(toolbarHint, positioned: .above, relativeTo: mosaicPanel)
+        mosaicPanel.onChange = { [weak self] options in
+            guard let self else { return }
+            self.mosaicOptions = options
+            self.window?.makeFirstResponder(self)
+            self.refreshCursor()
+            self.needsDisplay = true
+        }
         let mouse = NSEvent.mouseLocation
         if display.frame.contains(mouse) {
             hover = .init(x: mouse.x - display.frame.minX, y: display.frame.maxY - mouse.y)
@@ -81,12 +108,32 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         let size = strip.fittingSize
         let width = size.width + 12, height = max(38, size.height + 8)
         let x = max(6, min(bounds.width - width - 6, r.maxX - width))
+        let panelSize = mosaicPanel.isHidden ? .zero : mosaicPanel.intrinsicContentSize
+        let panelSpace = mosaicPanel.isHidden ? 0 : panelSize.height + 5
+        let hintSpace = ToolbarHintView.height + ToolbarHintView.gap
         let y: CGFloat
-        if r.maxY + 8 + height < bounds.maxY - 4 { y = r.maxY + 8 }
-        else if r.minY - 8 - height > 4 { y = r.minY - 8 - height }
-        else { y = max(4, r.maxY - height - 10) }
+        var panelBelow = true
+        if r.maxY + 8 + height + panelSpace + hintSpace <= bounds.maxY - 4 { y = r.maxY + 8 }
+        else if r.minY - 8 - height - hintSpace - panelSpace >= 4 {
+            y = r.minY - 8 - height - hintSpace; panelBelow = false
+        } else {
+            y = min(bounds.maxY - height - panelSpace - hintSpace - 4, max(4, r.maxY - height - hintSpace - 10))
+        }
         bar.frame = CGRect(x: x, y: y, width: width, height: height)
         strip.frame = CGRect(x: 6, y: (height - size.height) / 2, width: size.width, height: size.height)
+        if !mosaicPanel.isHidden {
+            let panelX = max(6, min(bounds.width - panelSize.width - 6, x))
+            mosaicPanel.frame = CGRect(x: panelX, y: panelBelow ? y + height + 5 : y - panelSpace,
+                                       width: panelSize.width, height: panelSize.height)
+        }
+        updateToolbarHint()
+    }
+
+    private func updateToolbarHint() {
+        guard !blocked, !bar.isHidden, let hoveredButton else { toolbarHint.isHidden = true; return }
+        let button = convert(hoveredButton.bounds, from: hoveredButton)
+        toolbarHint.show(hoveredButton.hint, button: button, below: bar.frame,
+                         avoiding: mosaicPanel.isHidden ? nil : mosaicPanel.frame, within: bounds)
     }
 
     override func draw(_ dirtyRect: NSRect) {
@@ -106,8 +153,26 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             if case let .move(_, initial) = drag {
                 visibleMarks = translated(marks, dx: selected.minX - initial.minX, dy: selected.minY - initial.minY)
             } else { visibleMarks = marks }
-            for mark in visibleMarks { mark.paint(cg, mosaic: mosaic, canvas: shot.size) }
-            if case let .annotation(mark) = drag { mark.paint(cg, mosaic: mosaic, canvas: shot.size) }
+            for (index, mark) in visibleMarks.enumerated() {
+                if case let .moveText(_, moving, _, delta) = drag, index == moving {
+                    mark.translated(dx: delta.x, dy: delta.y).paint(cg, textures: mosaicTextures, canvas: shot.size)
+                } else {
+                    mark.paint(cg, textures: mosaicTextures, canvas: shot.size)
+                }
+            }
+            if case let .annotation(mark) = drag {
+                mark.paint(cg, textures: mosaicTextures, canvas: shot.size)
+                if mark.tool == .mosaic && mark.mosaicOptions.area == .rectangle {
+                    let area = CGRect(corner: mark.start, to: mark.end)
+                    if !area.isEmpty {
+                        cg.setStrokeColor(accent.cgColor); cg.setLineWidth(1)
+                        cg.setLineDash(phase: 0, lengths: [3, 3]); cg.stroke(area)
+                    }
+                }
+            } else if let ring = brushRing(at: hover) {
+                cg.setStrokeColor(NSColor.black.withAlphaComponent(0.8).cgColor); cg.setLineWidth(2.5); cg.strokeEllipse(in: ring)
+                cg.setStrokeColor(NSColor.white.cgColor); cg.setLineWidth(1); cg.strokeEllipse(in: ring)
+            }
             cg.restoreGState()
             cg.setStrokeColor(accent.cgColor)
             cg.setLineWidth(1.2)
@@ -151,10 +216,27 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     private func windowUnder(_ p: CGPoint) -> CGRect? { display.windows.first(where: { $0.contains(p) }) }
     private func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil).clamped(to: bounds) }
 
+    private func overControls(_ p: CGPoint) -> Bool {
+        (!bar.isHidden && bar.frame.contains(p)) || (!mosaicPanel.isHidden && mosaicPanel.frame.contains(p))
+    }
+
+    private func brushRing(at point: CGPoint?) -> CGRect? {
+        guard tool == .mosaic, mosaicOptions.area == .brush, let point,
+              selection?.contains(point) == true, !overControls(point) else { return nil }
+        let diameter = mosaicOptions.brush.diameter
+        return CGRect(x: point.x - diameter / 2, y: point.y - diameter / 2, width: diameter, height: diameter)
+    }
+
+    private func invalidateRing(at point: CGPoint?) {
+        if let frame = brushRing(at: point) { setNeedsDisplay(frame.insetBy(dx: -4, dy: -4)) }
+    }
+
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
         guard !blocked else { NSCursor.arrow.set(); return }
+        invalidateRing(at: hover)
         hover = point(event)
+        invalidateRing(at: hover)
         if selection == nil, !((window?.isKeyWindow) ?? true) {
             window?.makeKey(); window?.makeFirstResponder(self)
         }
@@ -162,7 +244,10 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         if selection == nil { needsDisplay = true }
     }
     override func mouseExited(with event: NSEvent) {
+        invalidateRing(at: hover)
         hover = nil
+        hoveredButton = nil
+        updateToolbarHint()
         NSCursor.arrow.set()
         if selection == nil && drag == nil { needsDisplay = true }
     }
@@ -172,15 +257,24 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     func selectionCursor(at p: CGPoint) -> NSCursor {
         if blocked { return .arrow }
         if case .move = drag { return .closedHand }
+        if case .moveText = drag { return .closedHand }
         if case let .resize(_, _, edges) = drag { return resizeCursor(edges) }
         if case let .annotation(mark) = drag { return LanShotToolCursors.annotation(mark.tool) }
-        if !bar.isHidden, bar.frame.contains(p) { return .arrow }
+        if overControls(p) { return .arrow }
         if let textField, textField.frame.contains(p) { return .iBeam }
         guard let r = selection else { return .crosshair }
         if tool != .select { return r.contains(p) ? LanShotToolCursors.annotation(tool) : .arrow }
+        if textIndex(at: p, in: r) != nil { return .openHand }
         let edges = ResizeEdges.hit(at: p, in: r)
         if !edges.isEmpty { return resizeCursor(edges) }
         return r.contains(p) ? .openHand : .crosshair
+    }
+
+    private func textIndex(at point: CGPoint, in selection: CGRect) -> Int? {
+        guard selection.contains(point) else { return nil }
+        return marks.indices.reversed().first { index in
+            marks[index].textBounds?.insetBy(dx: -3, dy: -3).contains(point) == true
+        }
     }
 
     private func resizeCursor(_ edges: ResizeEdges) -> NSCursor {
@@ -204,12 +298,18 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         hover = p
         if let r = selection {
             if tool == .select {
+                if let index = textIndex(at: p, in: r), let box = marks[index].textBounds {
+                    drag = .moveText(p, index: index, bounds: box, delta: .zero)
+                    NSCursor.closedHand.set()
+                    return
+                }
                 let edges = ResizeEdges.hit(at: p, in: r)
                 if !edges.isEmpty { drag = .resize(p, r, edges); return }
                 if r.contains(p) { drag = .move(p, r); NSCursor.closedHand.set(); return }
             } else if r.contains(p) {
                 if tool == .text { openText(at: p); return }
-                drag = .annotation(Mark(tool: tool, start: p, end: p, color: colors[colorIndex], width: strokeWidth, points: [p]))
+                drag = .annotation(Mark(tool: tool, start: p, end: p, color: colors[colorIndex], width: strokeWidth,
+                                        points: [p], mosaicOptions: mosaicOptions))
                 needsDisplay = true
                 return
             } else { return }
@@ -232,13 +332,24 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             selection = CGRect(x: x, y: y, width: initial.width, height: initial.height)
             // Translate the annotations only when the move commits; draw the translated preview now.
             needsLayout = true
+        case let .moveText(start, index, box, _):
+            guard let r = selection else { return }
+            // Clamp where the text fits; allow clipped text to move back toward the crop.
+            func limit(_ d: CGFloat, _ near: CGFloat, _ far: CGFloat) -> CGFloat {
+                let lower = min(0, near, far), upper = max(0, near, far)
+                return min(upper, max(lower, d))
+            }
+            let dx = limit(p.x - start.x, r.minX - box.minX, r.maxX - box.maxX)
+            let dy = limit(p.y - start.y, r.minY - box.minY, r.maxY - box.maxY)
+            self.drag = .moveText(start, index: index, bounds: box, delta: CGPoint(x: dx, y: dy))
         case let .resize(start, initial, edges):
             selection = edges.resized(initial, by: .init(x: p.x - start.x, y: p.y - start.y), within: bounds)
             needsLayout = true
         case var .annotation(mark):
             guard let selection else { return }
             mark.end = p.clamped(to: selection)
-            if mark.tool == .pen { mark.points.append(mark.end) }
+            if (mark.tool == .pen || (mark.tool == .mosaic && mark.mosaicOptions.area == .brush)),
+               mark.points.last != mark.end { mark.points.append(mark.end) }
             self.drag = .annotation(mark)
         }
         needsDisplay = true
@@ -247,6 +358,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     override func mouseUp(with event: NSEvent) {
         guard !blocked else { return }
         mouseDragged(with: event)
+        hover = point(event)
         guard let drag else { return }
         self.drag = nil
         switch drag {
@@ -256,10 +368,15 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             else if selection == nil { actions?.reset(self) }
             draft = nil
         case let .annotation(mark):
-            if mark.tool == .pen || hypot(mark.start.x - mark.end.x, mark.start.y - mark.end.y) > 2 { append(mark) }
+            if mark.tool == .mosaic {
+                let area = CGRect(corner: mark.start, to: mark.end)
+                if mark.mosaicOptions.area == .brush || (area.width >= 2 && area.height >= 2) { append(mark) }
+            } else if mark.tool == .pen || hypot(mark.start.x - mark.end.x, mark.start.y - mark.end.y) > 2 { append(mark) }
         case let .move(_, initial):
             if let r = selection { translateAnnotations(dx: r.minX - initial.minX, dy: r.minY - initial.minY) }
-        case .resize: break
+        case let .moveText(_, index, _, delta):
+            if delta != .zero { apply(.moveText(index: index, delta: delta)) }
+        case .resize: refreshToolbar()
         }
         selectionCursor(at: point(event)).set()
         needsDisplay = true
@@ -285,29 +402,29 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     private func clearSelection(notify: Bool) {
         selection = nil
-        marks.removeAll(); redoStack.removeAll()
-        tool = .select; bar.isHidden = true
-        if notify { actions?.reset(self); refreshCursor() }
+        marks.removeAll(); undoStack.removeAll(); redoStack.removeAll()
+        tool = .select; bar.isHidden = true; mosaicPanel.isHidden = true
+        hoveredButton = nil; updateToolbarHint()
+        if notify { drag = nil; draft = nil; actions?.reset(self); refreshCursor() }
         needsDisplay = true
     }
 
     private func translated(_ marks: [Mark], dx: CGFloat, dy: CGFloat) -> [Mark] {
-        func move(_ p: CGPoint) -> CGPoint { .init(x: p.x + dx, y: p.y + dy) }
-        return marks.map { old in
-            var m = old; m.start = move(m.start); m.end = move(m.end); m.points = m.points.map(move)
-            return m
-        }
+        marks.map { $0.translated(dx: dx, dy: dy) }
     }
     private func translateAnnotations(dx: CGFloat, dy: CGFloat) {
         marks = translated(marks, dx: dx, dy: dy)
-        redoStack = translated(redoStack, dx: dx, dy: dy)
+        undoStack = undoStack.map { $0.translated(dx: dx, dy: dy) }
+        redoStack = redoStack.map { $0.translated(dx: dx, dy: dy) }
     }
 
     func export() -> CGImage? {
         commitText()
         guard let selection else { return nil }
-        return display.shot.rendered(selection, marks: marks, mosaic: mosaic)
+        return display.shot.rendered(selection, marks: marks, textures: mosaicTextures)
     }
+
+    @objc func copy(_ sender: Any?) { actions?.finish(self, as: .copy) }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
@@ -334,16 +451,33 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         super.keyDown(with: event)
     }
 
-    private func append(_ mark: Mark) {
-        marks.append(mark); redoStack.removeAll(); refreshToolbar(); needsDisplay = true
-    }
-    @objc private func undo() {
-        if let last = marks.popLast() { redoStack.append(last) }
+    private func append(_ mark: Mark) { apply(.add(mark)) }
+
+    private func apply(_ edit: Edit) {
+        perform(edit, forward: true)
+        undoStack.append(edit); redoStack.removeAll()
         refreshToolbar(); needsDisplay = true
+    }
+
+    private func perform(_ edit: Edit, forward: Bool) {
+        switch edit {
+        case let .add(mark):
+            if forward { marks.append(mark) } else { _ = marks.popLast() }
+        case let .moveText(index, delta):
+            let direction: CGFloat = forward ? 1 : -1
+            marks[index] = marks[index].translated(dx: delta.x * direction, dy: delta.y * direction)
+        }
+    }
+
+    @objc private func undo() {
+        guard drag == nil, let edit = undoStack.popLast() else { return }
+        perform(edit, forward: false); redoStack.append(edit)
+        refreshToolbar(); refreshCursor(); needsDisplay = true
     }
     @objc private func redo() {
-        if let last = redoStack.popLast() { marks.append(last) }
-        refreshToolbar(); needsDisplay = true
+        guard drag == nil, let edit = redoStack.popLast() else { return }
+        perform(edit, forward: true); undoStack.append(edit)
+        refreshToolbar(); refreshCursor(); needsDisplay = true
     }
 
     private func openText(at p: CGPoint) {
@@ -414,22 +548,37 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         undoButton = icon("arrow.uturn.backward", label: "撤销（⌘Z）", action: #selector(undo))
         redoButton = icon("arrow.uturn.forward", label: "重做（⇧⌘Z）", action: #selector(redo))
         separator()
-        _ = icon("text.viewfinder", label: "识别文字并复制（离线）", action: #selector(outputClicked(_:)), tag: 0)
-        _ = icon("pin", label: "贴到桌面", action: #selector(outputClicked(_:)), tag: 1)
-        _ = icon("square.and.arrow.down", label: "另存 PNG（⌘S）", action: #selector(outputClicked(_:)), tag: 2)
-        _ = icon("xmark", label: "取消（Esc）", action: #selector(outputClicked(_:)), tag: 3)
-        let copy = icon("checkmark", label: "复制到剪贴板（回车 / ⌘C）", action: #selector(outputClicked(_:)), tag: 4)
+        _ = outputButton("text.viewfinder", label: "提取文本并复制", output: .recognizeAndCopy)
+        _ = outputButton("text.alignleft", label: "提取文本并选取", output: .recognizeAndSelect)
+        let translate = outputButton("character.bubble", label: "翻译（macOS 15 或以上）", output: .translate)
+        if #unavailable(macOS 15.0) { translate.isEnabled = false }
+        scrollButton = outputButton("arrow.up.and.down", label: "滚动截图（框选至少 80 × 96 点）", output: .scroll)
+        _ = outputButton("pin", label: "贴到桌面", output: .pin)
+        _ = outputButton("square.and.arrow.down", label: "另存 PNG（⌘S）", output: .save)
+        _ = outputButton("xmark", label: "取消（Esc）", output: .cancel)
+        let copy = outputButton("checkmark", label: "复制到剪贴板（回车 / ⌘C）", output: .copy)
         copy.contentTintColor = accent
         copy.layer?.backgroundColor = accent.withAlphaComponent(0.14).cgColor
     }
 
-    private func icon(_ name: String, label: String, action: Selector, tag: Int = 0, width: CGFloat = 27, size: CGFloat = 14) -> NSButton {
+    private func outputButton(_ name: String, label: String, output: OutputAction) -> NSButton {
+        icon(name, label: label, action: #selector(outputClicked(_:)), tag: output.rawValue)
+    }
+
+    private func icon(_ name: String, label: String, action: Selector, tag: Int = 0, width: CGFloat = 27, size: CGFloat = 14) -> ToolbarHintButton {
         let image = NSImage(systemSymbolName: name, accessibilityDescription: label) ?? NSImage()
-        let b = NSButton(image: image, target: self, action: action)
+        let b = ToolbarHintButton(frame: .zero)
+        b.image = image; b.target = self; b.action = action
         b.symbolConfiguration = .init(pointSize: size, weight: .medium)
         b.isBordered = false; b.imagePosition = .imageOnly
         b.contentTintColor = NSColor.white.withAlphaComponent(0.9)
-        b.toolTip = label; b.setAccessibilityLabel(label); b.tag = tag
+        b.hint = label; b.tag = tag
+        b.onHover = { [weak self] button, entered in
+            guard let self else { return }
+            if entered { self.hoveredButton = button }
+            else if self.hoveredButton === button { self.hoveredButton = nil }
+            self.updateToolbarHint()
+        }
         b.wantsLayer = true; b.layer?.cornerRadius = 5
         strip.addArrangedSubview(b)
         b.widthAnchor.constraint(equalToConstant: width).isActive = true
@@ -445,6 +594,12 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         view.heightAnchor.constraint(equalToConstant: 16).isActive = true
     }
     private func refreshToolbar() {
+        let showMosaicPanel = tool == .mosaic && selection != nil
+        if mosaicPanel.isHidden == showMosaicPanel {
+            mosaicPanel.isHidden = !showMosaicPanel
+            needsLayout = true
+            layoutSubtreeIfNeeded()
+        }
         for (item, button) in tools {
             button.contentTintColor = item == tool ? accent : NSColor.white.withAlphaComponent(0.9)
             button.layer?.backgroundColor = item == tool ? accent.withAlphaComponent(0.14).cgColor : nil
@@ -452,13 +607,14 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         for (i, button) in colorButtons.enumerated() {
             button.layer?.backgroundColor = i == colorIndex ? NSColor.white.withAlphaComponent(0.16).cgColor : nil
         }
-        widthButton.toolTip = "切换线宽 / 字号（当前 \(Int(strokeWidth)) pt）"
-        undoButton.isEnabled = !marks.isEmpty; redoButton.isEnabled = !redoStack.isEmpty
+        widthButton.hint = "切换线宽 / 字号（当前 \(Int(strokeWidth)) pt）"
+        undoButton.isEnabled = !undoStack.isEmpty; redoButton.isEnabled = !redoStack.isEmpty
+        scrollButton.isEnabled = (selection?.width ?? .zero) >= 80 && (selection?.height ?? .zero) >= 96
+        updateToolbarHint()
     }
     private func choose(_ item: Tool) {
         commitText()
         tool = item
-        if item == .mosaic && mosaic == nil { mosaic = display.shot.mosaicImage() }
         window?.makeFirstResponder(self); refreshToolbar(); refreshCursor(); needsDisplay = true
     }
     @objc private func toolClicked(_ sender: NSButton) { choose(Tool.allCases[sender.tag]) }
@@ -470,6 +626,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         refreshToolbar(); window?.makeFirstResponder(self)
     }
     @objc private func outputClicked(_ sender: NSButton) {
-        actions?.finish(self, as: [.ocr, .pin, .save, .cancel, .copy][sender.tag])
+        guard let output = OutputAction(rawValue: sender.tag) else { return }
+        actions?.finish(self, as: output)
     }
 }

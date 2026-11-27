@@ -21,8 +21,8 @@ enum Tool: String, CaseIterable {
     case select, rectangle, ellipse, arrow, pen, mosaic, text
     var label: String {
         switch self {
-        case .select: "移动 / 缩放"; case .rectangle: "矩形"; case .ellipse: "椭圆"
-        case .arrow: "箭头"; case .pen: "画笔"; case .mosaic: "马赛克"; case .text: "文字"
+        case .select: "移动文字 / 调整选区"; case .rectangle: "矩形"; case .ellipse: "椭圆"
+        case .arrow: "箭头"; case .pen: "画笔"; case .mosaic: "马赛克"; case .text: "输入文字"
         }
     }
     var icon: String {
@@ -41,8 +41,29 @@ struct Mark {
     var width: CGFloat
     var points: [CGPoint] = []
     var text = ""
+    var mosaicOptions = MosaicOptions()
 
-    func paint(_ ctx: CGContext, mosaic: CGImage?, canvas: CGSize) {
+    private func textLine() -> CTLine {
+        CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
+            .font: NSFont.systemFont(ofSize: max(14, width * 5 + 2), weight: .semibold), .foregroundColor: color
+        ]))
+    }
+
+    var textBounds: CGRect? {
+        guard tool == .text else { return nil }
+        var ascent: CGFloat = 0, descent: CGFloat = 0
+        let advance = CTLineGetTypographicBounds(textLine(), &ascent, &descent, nil)
+        return CGRect(origin: start, size: CGSize(width: ceil(advance), height: ceil(ascent + descent)))
+    }
+
+    func translated(dx: CGFloat, dy: CGFloat) -> Mark {
+        func offset(_ p: CGPoint) -> CGPoint { .init(x: p.x + dx, y: p.y + dy) }
+        var mark = self
+        mark.start = offset(start); mark.end = offset(end); mark.points = points.map(offset)
+        return mark
+    }
+
+    func paint(_ ctx: CGContext, textures: MosaicTextures?, canvas: CGSize) {
         ctx.saveGState()
         defer { ctx.restoreGState() }
         ctx.setStrokeColor(color.cgColor)
@@ -72,15 +93,26 @@ struct Mark {
                 ctx.addLines(between: points); ctx.strokePath()
             }
         case .mosaic:
-            guard let mosaic else { break }
-            ctx.clip(to: rect)
-            ctx.interpolationQuality = .none
-            drawUpright(mosaic, in: CGRect(origin: .zero, size: canvas), on: ctx)
+            let options = mosaicOptions
+            if options.area == .rectangle {
+                guard !rect.isEmpty else { break }
+                ctx.clip(to: rect)
+            } else {
+                let radius = options.brush.diameter / 2
+                if points.count <= 1 {
+                    ctx.addEllipse(in: CGRect(x: start.x - radius, y: start.y - radius, width: radius * 2, height: radius * 2))
+                } else {
+                    let path = CGMutablePath()
+                    path.addLines(between: points)
+                    ctx.addPath(path.copy(strokingWithWidth: radius * 2, lineCap: .round, lineJoin: .round, miterLimit: 1))
+                }
+                ctx.clip()
+            }
+            guard let texture = textures?.texture(options.pattern) else { break }
+            ctx.interpolationQuality = options.pattern.style == .pixelate ? .none : .medium
+            drawUpright(texture, in: CGRect(origin: .zero, size: canvas), on: ctx)
         case .text:
-            let size = max(14, width * 5 + 2)
-            let line = CTLineCreateWithAttributedString(NSAttributedString(string: text, attributes: [
-                .font: NSFont.systemFont(ofSize: size, weight: .semibold), .foregroundColor: color
-            ]))
+            let line = textLine()
             var ascent: CGFloat = 0
             CTLineGetTypographicBounds(line, &ascent, nil, nil)
             ctx.translateBy(x: start.x, y: start.y + ascent)
@@ -116,15 +148,7 @@ struct Shot {
         return CGRect(x: x, y: y, width: right - x, height: bottom - y)
     }
 
-    func mosaicImage() -> CGImage? {
-        let w = max(1, Int(ceil(size.width / 9))), h = max(1, Int(ceil(size.height / 9)))
-        guard let ctx = bitmap(w, h, colorSpace: image.colorSpace) else { return nil }
-        ctx.interpolationQuality = .medium
-        ctx.draw(image, in: CGRect(x: 0, y: 0, width: w, height: h))
-        return ctx.makeImage()
-    }
-
-    func rendered(_ rect: CGRect, marks: [Mark], mosaic: CGImage?) -> CGImage? {
+    func rendered(_ rect: CGRect, marks: [Mark], textures: MosaicTextures? = nil) -> CGImage? {
         let crop = pixels(rect)
         guard !crop.isEmpty, let cropped = image.cropping(to: crop) else { return nil }
         guard !marks.isEmpty else { return cropped }
@@ -133,8 +157,8 @@ struct Shot {
         ctx.translateBy(x: -crop.minX, y: crop.maxY)
         ctx.scaleBy(x: scaleX, y: -scaleY)
         ctx.clip(to: rect)
-        let pixelated = mosaic ?? (marks.contains(where: { $0.tool == .mosaic }) ? mosaicImage() : nil)
-        for mark in marks { mark.paint(ctx, mosaic: pixelated, canvas: size) }
+        let mosaic = textures ?? (marks.contains(where: { $0.tool == .mosaic }) ? MosaicTextures(shot: self) : nil)
+        for mark in marks { mark.paint(ctx, textures: mosaic, canvas: size) }
         return ctx.makeImage()
     }
 }

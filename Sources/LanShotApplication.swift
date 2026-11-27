@@ -1,7 +1,6 @@
 import AppKit
 import Carbon.HIToolbox
 import UniformTypeIdentifiers
-import Vision
 
 @MainActor
 final class CaptureSession: CanvasActions {
@@ -95,6 +94,8 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var status: NSStatusItem!
     private lazy var controlWindow = makeControlWindow()
     private var requestedScreenPermission = false
+    private var openingTask: Task<Void, Never>?
+    private let requestedScrollKey = "didRequestAutomaticScrollPermission"
     private var captureItem: NSMenuItem!
     private var hotkeyMenu: NSMenu!
     private var hotkey: HotKey!
@@ -106,6 +107,10 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var pins: [NSPanel] = []
     private var closePinsItem: NSMenuItem!
     private var toastPanel: NSPanel?
+    private var ocrPanel: LanShotRecognitionPanel?
+    private var translationPanel: LanShotTranslationPanel?
+    private var pendingTranslation: UUID?
+    private var rollingCapture: LanShotRollingCapture?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         setupMainMenu()
@@ -116,7 +121,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.button?.image = glyph
         status.button?.toolTip = "岚截图 · 本地截图"
         status.menu = menu
-        menu.addItem(withTitle: "打开岚截图…", action: #selector(showControlWindow), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "权限与设置…", action: #selector(showControlWindow), keyEquivalent: "").target = self
         captureItem = menu.addItem(withTitle: "开始截图", action: #selector(startFromMenu), keyEquivalent: "")
         captureItem.target = self
         hotkeyMenu = NSMenu(title: "截图快捷键")
@@ -137,21 +142,47 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         closePinsItem.target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "屏幕录制权限…", action: #selector(permissionSettings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "辅助功能权限…", action: #selector(scrollPermissionSettings), keyEquivalent: "").target = self
         menu.addItem(withTitle: "关于岚截图", action: #selector(about), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出岚截图", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
-        showControlWindow()
-        // Put the controls on screen before the system opens its own permission UI.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
-            guard let self, self.controlWindow.isVisible else { return }
-            _ = self.ensureScreenPermission()
-            self.refreshControlWindow()
-        }
+        openForCapture()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showControlWindow()
+        openForCapture()
         return false
+    }
+
+    private func openForCapture() {
+        guard session == nil, !capturePending, !dialogOpen, rollingCapture == nil, openingTask == nil else { return }
+        let needsScrollPrompt = !AutomaticScrollTarget.hasPermission && !UserDefaults.standard.bool(forKey: requestedScrollKey)
+        if ScreenGrabber.hasPermission && !needsScrollPrompt {
+            startCapture(delay: true)
+            return
+        }
+        // Only show the control window while system permissions need attention.
+        showControlWindow()
+        openingTask = Task { [weak self] in
+            defer { self?.openingTask = nil }
+            try? await Task.sleep(for: .milliseconds(350))
+            guard let self, !Task.isCancelled, self.controlWindow.isVisible else { return }
+            _ = self.ensureScreenPermission()
+            self.refreshControlWindow()
+            while !Task.isCancelled && self.controlWindow.isVisible {
+                if ScreenGrabber.hasPermission, NSApp.isActive {
+                    if !AutomaticScrollTarget.hasPermission && !UserDefaults.standard.bool(forKey: self.requestedScrollKey) {
+                        UserDefaults.standard.set(true, forKey: self.requestedScrollKey)
+                        _ = AutomaticScrollTarget.requestPermission()
+                        try? await Task.sleep(for: .milliseconds(700))
+                        continue
+                    }
+                    self.startCapture(delay: true)
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(400))
+            }
+        }
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -199,7 +230,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         main.setSubmenu(applicationMenu, for: applicationItem)
         let editParent = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
         let edit = NSMenu(title: "编辑")
-        for (title, action, key) in [("剪切", #selector(NSText.cut(_:)), "x"), ("粘贴", #selector(NSText.paste(_:)), "v"),
+        for (title, action, key) in [("剪切", #selector(NSText.cut(_:)), "x"), ("复制", #selector(NSText.copy(_:)), "c"), ("粘贴", #selector(NSText.paste(_:)), "v"),
                                       ("全选", #selector(NSResponder.selectAll(_:)), "a")] {
             edit.addItem(withTitle: title, action: action, keyEquivalent: key)
         }
@@ -226,6 +257,10 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func startFromMenu() { startCapture(delay: true) }
     private func startCapture(delay: Bool) {
         guard !capturePending, !dialogOpen else { return }
+        if let rollingCapture {
+            guard rollingCapture.isShowingResult else { return }
+            rollingCapture.close()
+        }
         if let session { session.hide(); self.session = nil; restoreFocus() }
         toastPanel?.orderOut(nil); toastPanel = nil
         previousApp = NSWorkspace.shared.frontmostApplication
@@ -234,6 +269,10 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             showControlWindow()
             return
         }
+        openingTask?.cancel()
+        ocrPanel?.close()
+        pendingTranslation = nil
+        translationPanel?.close()
         let windowWasVisible = controlWindow.isVisible
         controlWindow.orderOut(nil)
         capturePending = true
@@ -258,7 +297,11 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func finish(_ canvas: CaptureCanvas, action: OutputAction) {
         guard let session, !dialogOpen else { return }
         if action == .cancel { dismiss(); return }
-        guard canvas.selection != nil else { return }
+        guard let selection = canvas.selection else { return }
+        if action == .scroll {
+            startRollingCapture(from: canvas.display, selection: selection)
+            return
+        }
         guard let image = canvas.export() else { showAlert("无法生成图片", "请重新框选。 "); return }
         switch action {
         case .copy:
@@ -289,32 +332,79 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             let anchor = canvas.selection ?? .zero
             dismiss()
             pin(image, size: anchor.size, frame: canvas.display.frame, anchor: anchor.origin)
-        case .ocr:
+        case .recognizeAndCopy:
             let destination = canvas.display.frame
             dismiss()
-            // Vision runs locally, away from the AppKit main thread.
-            DispatchQueue.global(qos: .userInitiated).async {
-                let request = VNRecognizeTextRequest()
-                request.recognitionLevel = .accurate
-                let supported = (try? request.supportedRecognitionLanguages()) ?? []
-                let languages = ["zh-Hans", "zh-Hant", "en-US"].filter(supported.contains)
-                if !languages.isEmpty { request.recognitionLanguages = languages }
-                let text: String?
-                do {
-                    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
-                    text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
-                } catch { text = nil }
-                DispatchQueue.main.async { [weak self] in
-                    guard let self else { return }
-                    if let text, !text.isEmpty {
-                        let paste = NSPasteboard.general
-                        paste.clearContents(); let copied = paste.setString(text, forType: .string)
-                        self.toast(copied ? "识别的文字已复制" : "识别成功，复制失败", around: destination)
-                    } else { self.toast(text == nil ? "文字识别失败" : "没有识别到文字", around: destination) }
+            LanShotTextRecognition.recognizeInBackground(image) { [weak self] result in
+                guard let self else { return }
+                let message = LanShotTextRecognition.copyResult(result, to: .general)
+                self.toast(message, around: destination)
+            }
+        case .recognizeAndSelect:
+            let destination = canvas.display.frame
+            dismiss()
+            showRecognition(of: image, on: destination)
+        case .translate:
+            guard #available(macOS 15.0, *) else { return }
+            let destination = canvas.display.frame
+            dismiss()
+            let request = UUID()
+            pendingTranslation = request
+            LanShotTextRecognition.recognizeInBackground(image, autoDetectLanguage: true) { [weak self] result in
+                guard let self, self.pendingTranslation == request else { return }
+                self.pendingTranslation = nil
+                switch result {
+                case let .success(text) where !text.isEmpty: self.showTranslation(of: text, on: destination)
+                case .success: self.toast("没有识别到文字", around: destination)
+                case .failure: self.toast("文字识别失败", around: destination)
                 }
             }
-        case .cancel: break
+        case .scroll, .cancel: break
         }
+    }
+
+    private func startRollingCapture(from display: DisplayShot, selection: CGRect) {
+        guard let id = display.displayID else { return }
+        guard selection.width >= 80, selection.height >= 96 else {
+            NSSound.beep()
+            return
+        }
+        let pixels = display.shot.pixels(selection)
+        let source = CGRect(x: pixels.minX / display.shot.scaleX, y: pixels.minY / display.shot.scaleY,
+                            width: pixels.width / display.shot.scaleX, height: pixels.height / display.shot.scaleY)
+        dismiss()
+        let rolling = LanShotRollingCapture(displayID: id, source: source, pixels: pixels, displayFrame: display.frame) { [weak self] in
+            self?.rollingCapture = nil
+        }
+        rollingCapture = rolling
+        rolling.start()
+    }
+
+    private func showRecognition(of image: CGImage, on frame: CGRect) {
+        ocrPanel?.close()
+        let visible = NSScreen.screens.first(where: { $0.frame == frame })?.visibleFrame ?? frame
+        let panel = LanShotRecognitionPanel(visibleFrame: visible)
+        panel.onClose = { [weak self] in self?.ocrPanel = nil }
+        if #available(macOS 15.0, *) {
+            panel.onTranslate = { [weak self] text in self?.showTranslation(of: text, on: frame) }
+        }
+        ocrPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
+        LanShotTextRecognition.recognizeInBackground(image) { [weak panel] result in
+            panel?.display(result)
+        }
+    }
+
+    @available(macOS 15.0, *)
+    private func showTranslation(of text: String, on frame: CGRect) {
+        translationPanel?.close()
+        let visible = NSScreen.screens.first(where: { $0.frame == frame })?.visibleFrame ?? frame
+        let panel = LanShotTranslationPanel(text: text, visibleFrame: visible)
+        panel.onClose = { [weak self] in self?.translationPanel = nil }
+        translationPanel = panel
+        NSApp.activate(ignoringOtherApps: true)
+        panel.makeKeyAndOrderFront(nil)
     }
 
     private func dismiss() { session?.hide(); session = nil; restoreFocus() }
@@ -376,9 +466,14 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             NSWorkspace.shared.open(url)
         }
     }
+    @objc private func scrollPermissionSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+            NSWorkspace.shared.open(url)
+        }
+    }
     @objc private func about() {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
-        showAlert("岚截图 \(version)", "使用 macOS 原生框架取屏、标注与识别文字；无需登录，无网络请求。")
+        showAlert("岚截图 \(version)", "使用 macOS 原生框架取屏、标注、识别与翻译；无需登录。首次翻译可能需要系统下载语言包。")
     }
     private func showAlert(_ title: String, _ message: String) {
         NSApp.activate(ignoringOtherApps: true)
