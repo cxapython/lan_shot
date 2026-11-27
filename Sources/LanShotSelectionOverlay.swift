@@ -70,7 +70,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
         if let tracking { removeTrackingArea(tracking) }
-        let area = NSTrackingArea(rect: .zero, options: [.activeAlways, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved], owner: self)
+        let area = NSTrackingArea(rect: .zero, options: [.activeInActiveApp, .inVisibleRect, .mouseEnteredAndExited, .mouseMoved, .cursorUpdate], owner: self)
         addTrackingArea(area)
         tracking = area
     }
@@ -153,12 +153,12 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
     override func mouseMoved(with event: NSEvent) {
-        guard !blocked else { return }
+        guard !blocked else { NSCursor.arrow.set(); return }
         hover = point(event)
         if selection == nil, !((window?.isKeyWindow) ?? true) {
             window?.makeKey(); window?.makeFirstResponder(self)
         }
-        cursor(at: hover!)
+        selectionCursor(at: hover!).set()
         if selection == nil { needsDisplay = true }
     }
     override func mouseExited(with event: NSEvent) {
@@ -167,14 +167,33 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         if selection == nil && drag == nil { needsDisplay = true }
     }
 
-    private func cursor(at p: CGPoint) {
-        guard let r = selection, tool == .select else { NSCursor.crosshair.set(); return }
+    override func cursorUpdate(with event: NSEvent) { selectionCursor(at: point(event)).set() }
+
+    func selectionCursor(at p: CGPoint) -> NSCursor {
+        if blocked { return .arrow }
+        if case .move = drag { return .closedHand }
+        if case let .resize(_, _, edges) = drag { return resizeCursor(edges) }
+        if case let .annotation(mark) = drag { return LanShotToolCursors.annotation(mark.tool) }
+        if !bar.isHidden, bar.frame.contains(p) { return .arrow }
+        if let textField, textField.frame.contains(p) { return .iBeam }
+        guard let r = selection else { return .crosshair }
+        if tool != .select { return r.contains(p) ? LanShotToolCursors.annotation(tool) : .arrow }
         let edges = ResizeEdges.hit(at: p, in: r)
-        if edges == .left || edges == .right { NSCursor.resizeLeftRight.set() }
-        else if edges == .top || edges == .bottom { NSCursor.resizeUpDown.set() }
-        else if !edges.isEmpty { NSCursor.crosshair.set() }
-        else if r.contains(p) { NSCursor.openHand.set() }
-        else { NSCursor.crosshair.set() }
+        if !edges.isEmpty { return resizeCursor(edges) }
+        return r.contains(p) ? .openHand : .crosshair
+    }
+
+    private func resizeCursor(_ edges: ResizeEdges) -> NSCursor {
+        if edges == [.left, .top] || edges == [.right, .bottom] { return LanShotToolCursors.diagonalNWSE }
+        if edges == [.right, .top] || edges == [.left, .bottom] { return LanShotToolCursors.diagonalNESW }
+        if edges == .left || edges == .right { return .resizeLeftRight }
+        return .resizeUpDown
+    }
+
+    private func refreshCursor() {
+        guard let window, window.isVisible, window.frame.contains(NSEvent.mouseLocation) else { return }
+        let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
+        selectionCursor(at: p).set()
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -242,7 +261,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             if let r = selection { translateAnnotations(dx: r.minX - initial.minX, dy: r.minY - initial.minY) }
         case .resize: break
         }
-        cursor(at: point(event))
+        selectionCursor(at: point(event)).set()
         needsDisplay = true
     }
 
@@ -260,6 +279,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         needsLayout = true
         layoutSubtreeIfNeeded()
         actions?.selected(self)
+        refreshCursor()
         needsDisplay = true
     }
 
@@ -267,7 +287,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         selection = nil
         marks.removeAll(); redoStack.removeAll()
         tool = .select; bar.isHidden = true
-        if notify { actions?.reset(self) }
+        if notify { actions?.reset(self); refreshCursor() }
         needsDisplay = true
     }
 
@@ -439,7 +459,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         commitText()
         tool = item
         if item == .mosaic && mosaic == nil { mosaic = display.shot.mosaicImage() }
-        window?.makeFirstResponder(self); refreshToolbar(); needsDisplay = true
+        window?.makeFirstResponder(self); refreshToolbar(); refreshCursor(); needsDisplay = true
     }
     @objc private func toolClicked(_ sender: NSButton) { choose(Tool.allCases[sender.tag]) }
     @objc private func colorClicked(_ sender: NSButton) {

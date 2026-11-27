@@ -5,9 +5,12 @@ struct Entry {
     @MainActor
     static func main() {
         let app = NSApplication.shared
-        app.setActivationPolicy(.accessory)
-        if CommandLine.arguments.contains("--self-test") { exit(runSelfTest()) }
+        if CommandLine.arguments.contains("--self-test") {
+            app.setActivationPolicy(.accessory)
+            exit(runSelfTest())
+        }
         if CommandLine.arguments.contains("--screen-probe") {
+            app.setActivationPolicy(.accessory)
             if !ScreenGrabber.hasPermission { print("Screen Recording: not granted"); exit(2) }
             Task {
                 do {
@@ -19,6 +22,7 @@ struct Entry {
             app.run()
             exit(1)
         }
+        app.setActivationPolicy(.regular)
         let delegate = ShotApp()
         app.delegate = delegate
         withExtendedLifetime(delegate) { app.run() }

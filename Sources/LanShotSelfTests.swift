@@ -66,7 +66,22 @@ func runSelfTest() -> Int32 {
         try check(view.selection == win, "click selects window bounds")
         let border = view.subviews.first!
         try check(!border.isHidden && border.frame.width > 400 && border.frame.width < full.width, "toolbar measured and visible")
+        let center = CGPoint(x: win.midX, y: win.midY)
+        let resizeCorner = CGPoint(x: win.minX, y: win.minY)
+        try check(view.selectionCursor(at: center) === NSCursor.openHand, "move tool cursor")
+        try check(view.selectionCursor(at: resizeCorner) === LanShotToolCursors.diagonalNWSE, "diagonal resize cursor")
+        let tools = (border.subviews.first as? NSStackView)?.arrangedSubviews.compactMap { $0 as? NSButton } ?? []
+        try check(tools.count >= 7, "annotation toolbar buttons available")
+        tools[2].performClick(nil)
+        let ellipseCursor = view.selectionCursor(at: center)
         view.keyDown(with: key("4", 21))
+        let arrowCursor = view.selectionCursor(at: center)
+        try check(ellipseCursor === LanShotToolCursors.annotation(.ellipse) && arrowCursor === LanShotToolCursors.annotation(.arrow)
+                  && ellipseCursor !== arrowCursor && arrowCursor !== NSCursor.crosshair, "toolbar and shortcut switch annotation cursors")
+        tools[6].performClick(nil)
+        try check(view.selectionCursor(at: center) === NSCursor.iBeam, "text tool cursor")
+        try check(view.selectionCursor(at: CGPoint(x: border.frame.midX, y: border.frame.midY)) === NSCursor.arrow, "toolbar retains arrow cursor")
+        tools[3].performClick(nil)
         let end = CGPoint(x: 250, y: 190)
         view.mouseDown(with: mouse(.leftMouseDown, start)); view.mouseDragged(with: mouse(.leftMouseDragged, end)); view.mouseUp(with: mouse(.leftMouseUp, end))
         try check(view.marks.count == 1 && view.marks[0].tool == .arrow, "key selects annotation tool and drag draws arrow")
@@ -95,7 +110,7 @@ func runSelfTest() -> Int32 {
             }
         }
     }
-    do { try test(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic, PNG, selection, toolbar, undo/redo and export dispatch"); return 0 }
+    do { try test(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic, PNG, selection, toolbar, tool cursors, undo/redo and export dispatch"); return 0 }
     catch let failure as Failure { print("FAIL: \(failure.message)"); return 1 }
     catch { print("FAIL: \(error)"); return 1 }
 }

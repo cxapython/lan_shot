@@ -93,6 +93,8 @@ private final class HotKey {
 @MainActor
 final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private var status: NSStatusItem!
+    private lazy var controlWindow = makeControlWindow()
+    private var requestedScreenPermission = false
     private var captureItem: NSMenuItem!
     private var hotkeyMenu: NSMenu!
     private var hotkey: HotKey!
@@ -114,6 +116,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         status.button?.image = glyph
         status.button?.toolTip = "岚截图 · 本地截图"
         status.menu = menu
+        menu.addItem(withTitle: "打开岚截图…", action: #selector(showControlWindow), keyEquivalent: "").target = self
         captureItem = menu.addItem(withTitle: "开始截图", action: #selector(startFromMenu), keyEquivalent: "")
         captureItem.target = self
         hotkeyMenu = NSMenu(title: "截图快捷键")
@@ -137,6 +140,48 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         menu.addItem(withTitle: "关于岚截图", action: #selector(about), keyEquivalent: "").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出岚截图", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        showControlWindow()
+        // Put the controls on screen before the system opens its own permission UI.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            guard let self, self.controlWindow.isVisible else { return }
+            _ = self.ensureScreenPermission()
+            self.refreshControlWindow()
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showControlWindow()
+        return false
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if controlWindow.isVisible { refreshControlWindow() }
+    }
+
+    private func makeControlWindow() -> LanShotControlWindow {
+        let window = LanShotControlWindow()
+        window.onCapture = { [weak self] in self?.startCapture(delay: true) }
+        window.onPermissionSettings = { [weak self] in self?.permissionSettings() }
+        return window
+    }
+
+    @objc private func showControlWindow() {
+        guard session == nil, !capturePending, !dialogOpen else { return }
+        refreshControlWindow()
+        NSApp.activate(ignoringOtherApps: true)
+        controlWindow.makeKeyAndOrderFront(nil)
+    }
+
+    private func refreshControlWindow() {
+        controlWindow.update(permissionGranted: ScreenGrabber.hasPermission,
+                             shortcut: shortcut.map { HotKey.options[$0].name })
+    }
+
+    private func ensureScreenPermission() -> Bool {
+        if ScreenGrabber.hasPermission { return true }
+        if requestedScreenPermission { return false }
+        requestedScreenPermission = true
+        return ScreenGrabber.requestPermission()
     }
 
     func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
@@ -145,6 +190,13 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     }
     private func setupMainMenu() {
         let main = NSMenu()
+        let applicationItem = NSMenuItem()
+        let applicationMenu = NSMenu(title: "岚截图")
+        applicationMenu.addItem(withTitle: "关于岚截图", action: #selector(about), keyEquivalent: "").target = self
+        applicationMenu.addItem(.separator())
+        applicationMenu.addItem(withTitle: "退出岚截图", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        main.addItem(applicationItem)
+        main.setSubmenu(applicationMenu, for: applicationItem)
         let editParent = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
         let edit = NSMenu(title: "编辑")
         for (title, action, key) in [("剪切", #selector(NSText.cut(_:)), "x"), ("粘贴", #selector(NSText.paste(_:)), "v"),
@@ -158,6 +210,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let shortcut { captureItem.title = "开始截图    \(HotKey.options[shortcut].name)" }
         else { captureItem.title = "开始截图（快捷键未注册）" }
         for item in hotkeyMenu.items { item.state = item.tag == shortcut ? .on : .off }
+        if controlWindow.isVisible { refreshControlWindow() }
     }
     @objc private func changeHotkey(_ item: NSMenuItem) {
         guard item.tag != shortcut else { return }
@@ -176,21 +229,17 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         if let session { session.hide(); self.session = nil; restoreFocus() }
         toastPanel?.orderOut(nil); toastPanel = nil
         previousApp = NSWorkspace.shared.frontmostApplication
-        guard ScreenGrabber.hasPermission || ScreenGrabber.requestPermission() else {
-            NSApp.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "请允许岚截图读取屏幕"
-            alert.informativeText = "在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」打开岚截图的权限；如果系统提示，退出后重新打开应用。截图不会上传。"
-            alert.addButton(withTitle: "打开系统设置")
-            alert.addButton(withTitle: "稍后")
-            if alert.runModal() == .alertFirstButtonReturn { permissionSettings() }
+        guard ensureScreenPermission() else {
             previousApp = nil
+            showControlWindow()
             return
         }
+        let windowWasVisible = controlWindow.isVisible
+        controlWindow.orderOut(nil)
         capturePending = true
         Task {
             defer { capturePending = false }
-            if delay { try? await Task.sleep(for: .milliseconds(125)) }
+            if delay || windowWasVisible { try? await Task.sleep(for: .milliseconds(125)) }
             do {
                 let shots = try await ScreenGrabber.grab()
                 let active = CaptureSession(displays: shots)
@@ -198,6 +247,8 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 session = active
                 active.show()
             } catch {
+                capturePending = false
+                if windowWasVisible { showControlWindow() }
                 showAlert("无法截图", error.localizedDescription)
                 restoreFocus()
             }
@@ -326,7 +377,8 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     @objc private func about() {
-        showAlert("岚截图 1.0.0", "使用 macOS 原生框架取屏、标注与识别文字；无需登录，无网络请求。")
+        let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        showAlert("岚截图 \(version)", "使用 macOS 原生框架取屏、标注与识别文字；无需登录，无网络请求。")
     }
     private func showAlert(_ title: String, _ message: String) {
         NSApp.activate(ignoringOtherApps: true)
