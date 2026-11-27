@@ -1,0 +1,335 @@
+import AppKit
+import Carbon.HIToolbox
+import UniformTypeIdentifiers
+import Vision
+
+@MainActor
+final class CaptureSession: CanvasActions {
+    let windows: [CaptureWindow]
+    let canvases: [CaptureCanvas]
+    private weak var key: CaptureWindow?
+    var onFinish: ((CaptureCanvas, OutputAction) -> Void)?
+
+    init(displays: [DisplayShot]) {
+        canvases = displays.map(CaptureCanvas.init(display:))
+        windows = zip(displays, canvases).map { display, canvas in
+            let w = CaptureWindow(contentRect: display.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+            w.contentView = canvas
+            w.level = .screenSaver
+            w.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+            w.hidesOnDeactivate = false; w.isReleasedWhenClosed = false; w.hasShadow = false
+            w.acceptsMouseMovedEvents = true
+            w.setFrame(display.frame, display: false)
+            return w
+        }
+        canvases.forEach { $0.actions = self }
+    }
+
+    func show() {
+        NSApp.activate(ignoringOtherApps: true)
+        for w in windows { w.orderFrontRegardless() }
+        let w = key ?? windows.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? windows.first
+        w?.makeKeyAndOrderFront(nil)
+        if let canvas = w?.contentView { w?.makeFirstResponder(canvas) }
+        NSCursor.crosshair.set()
+    }
+    func hide() {
+        key = windows.first(where: \.isKeyWindow) ?? key
+        windows.forEach { $0.orderOut(nil) }
+        NSCursor.arrow.set()
+    }
+    func selected(_ canvas: CaptureCanvas) { canvases.forEach { $0.blocked = $0 !== canvas } }
+    func reset(_ canvas: CaptureCanvas) { canvases.forEach { $0.blocked = false } }
+    func finish(_ canvas: CaptureCanvas, as action: OutputAction) { onFinish?(canvas, action) }
+}
+
+private final class PinPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override func cancelOperation(_ sender: Any?) { close() }
+}
+
+private final class HotKey {
+    static let signature: OSType = 0x4C534854 // LSHT
+    static let options: [(name: String, code: UInt32, modifiers: UInt32)] = [
+        ("⌃⇧A", UInt32(kVK_ANSI_A), UInt32(controlKey | shiftKey)),
+        ("⌃⌘A", UInt32(kVK_ANSI_A), UInt32(controlKey | cmdKey)),
+        ("⌃⌥A", UInt32(kVK_ANSI_A), UInt32(controlKey | optionKey)),
+    ]
+    private var handler: EventHandlerRef?
+    private var ref: EventHotKeyRef?
+    let callback: () -> Void
+
+    init(callback: @escaping () -> Void) {
+        self.callback = callback
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
+            guard let event, let data else { return OSStatus(eventNotHandledErr) }
+            var id = EventHotKeyID()
+            let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
+                                           nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
+            guard status == noErr, id.signature == HotKey.signature else { return OSStatus(eventNotHandledErr) }
+            Unmanaged<HotKey>.fromOpaque(data).takeUnretainedValue().callback()
+            return noErr
+        }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
+    }
+
+    func register(_ index: Int) -> Bool {
+        guard handler != nil, Self.options.indices.contains(index) else { return false }
+        let item = Self.options[index]
+        var next: EventHotKeyRef?
+        let status = RegisterEventHotKey(item.code, item.modifiers, EventHotKeyID(signature: Self.signature, id: 1),
+                                         GetApplicationEventTarget(), 0, &next)
+        guard status == noErr, let next else { return false }
+        if let ref { UnregisterEventHotKey(ref) }
+        ref = next
+        return true
+    }
+    deinit {
+        if let ref { UnregisterEventHotKey(ref) }
+        if let handler { RemoveEventHandler(handler) }
+    }
+}
+
+@MainActor
+final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private var status: NSStatusItem!
+    private var captureItem: NSMenuItem!
+    private var hotkeyMenu: NSMenu!
+    private var hotkey: HotKey!
+    private var shortcut: Int?
+    private var session: CaptureSession?
+    private var capturePending = false
+    private var dialogOpen = false
+    private var previousApp: NSRunningApplication?
+    private var pins: [NSPanel] = []
+    private var closePinsItem: NSMenuItem!
+    private var toastPanel: NSPanel?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupMainMenu()
+        let menu = NSMenu()
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let glyph = NSImage(systemSymbolName: "viewfinder", accessibilityDescription: "岚截图")
+        glyph?.isTemplate = true
+        status.button?.image = glyph
+        status.button?.toolTip = "岚截图 · 本地截图"
+        status.menu = menu
+        captureItem = menu.addItem(withTitle: "开始截图", action: #selector(startFromMenu), keyEquivalent: "")
+        captureItem.target = self
+        hotkeyMenu = NSMenu(title: "截图快捷键")
+        let parent = menu.addItem(withTitle: "截图快捷键", action: nil, keyEquivalent: "")
+        menu.setSubmenu(hotkeyMenu, for: parent)
+        for (i, config) in HotKey.options.enumerated() {
+            let item = hotkeyMenu.addItem(withTitle: config.name, action: #selector(changeHotkey(_:)), keyEquivalent: "")
+            item.target = self; item.tag = i
+        }
+        hotkey = HotKey { [weak self] in
+            Task { @MainActor in self?.startCapture(delay: false) }
+        }
+        let stored = UserDefaults.standard.integer(forKey: "captureHotKey")
+        if hotkey.register(stored) { shortcut = stored }
+        else if let fallback = HotKey.options.indices.first(where: { $0 != stored && hotkey.register($0) }) { shortcut = fallback }
+        updateHotkeyDisplay()
+        closePinsItem = menu.addItem(withTitle: "关闭所有贴图", action: #selector(closePins), keyEquivalent: "")
+        closePinsItem.target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "屏幕录制权限…", action: #selector(permissionSettings), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "关于岚截图", action: #selector(about), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出岚截图", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === closePinsItem { return !pins.isEmpty }
+        return true
+    }
+    private func setupMainMenu() {
+        let main = NSMenu()
+        let editParent = NSMenuItem(title: "编辑", action: nil, keyEquivalent: "")
+        let edit = NSMenu(title: "编辑")
+        for (title, action, key) in [("剪切", #selector(NSText.cut(_:)), "x"), ("粘贴", #selector(NSText.paste(_:)), "v"),
+                                      ("全选", #selector(NSResponder.selectAll(_:)), "a")] {
+            edit.addItem(withTitle: title, action: action, keyEquivalent: key)
+        }
+        main.addItem(editParent); main.setSubmenu(edit, for: editParent)
+        NSApp.mainMenu = main
+    }
+    private func updateHotkeyDisplay() {
+        if let shortcut { captureItem.title = "开始截图    \(HotKey.options[shortcut].name)" }
+        else { captureItem.title = "开始截图（快捷键未注册）" }
+        for item in hotkeyMenu.items { item.state = item.tag == shortcut ? .on : .off }
+    }
+    @objc private func changeHotkey(_ item: NSMenuItem) {
+        guard item.tag != shortcut else { return }
+        guard hotkey.register(item.tag) else {
+            showAlert("无法设置该快捷键", "它可能已被微信、其他应用或系统占用。已有设置保持不变。")
+            return
+        }
+        shortcut = item.tag
+        UserDefaults.standard.set(item.tag, forKey: "captureHotKey")
+        updateHotkeyDisplay()
+    }
+
+    @objc private func startFromMenu() { startCapture(delay: true) }
+    private func startCapture(delay: Bool) {
+        guard !capturePending, !dialogOpen else { return }
+        if let session { session.hide(); self.session = nil; restoreFocus() }
+        toastPanel?.orderOut(nil); toastPanel = nil
+        previousApp = NSWorkspace.shared.frontmostApplication
+        guard ScreenGrabber.hasPermission || ScreenGrabber.requestPermission() else {
+            NSApp.activate(ignoringOtherApps: true)
+            let alert = NSAlert()
+            alert.messageText = "请允许岚截图读取屏幕"
+            alert.informativeText = "在「系统设置 → 隐私与安全性 → 屏幕与系统音频录制」打开岚截图的权限；如果系统提示，退出后重新打开应用。截图不会上传。"
+            alert.addButton(withTitle: "打开系统设置")
+            alert.addButton(withTitle: "稍后")
+            if alert.runModal() == .alertFirstButtonReturn { permissionSettings() }
+            previousApp = nil
+            return
+        }
+        capturePending = true
+        Task {
+            defer { capturePending = false }
+            if delay { try? await Task.sleep(for: .milliseconds(125)) }
+            do {
+                let shots = try await ScreenGrabber.grab()
+                let active = CaptureSession(displays: shots)
+                active.onFinish = { [weak self] canvas, type in self?.finish(canvas, action: type) }
+                session = active
+                active.show()
+            } catch {
+                showAlert("无法截图", error.localizedDescription)
+                restoreFocus()
+            }
+        }
+    }
+
+    private func finish(_ canvas: CaptureCanvas, action: OutputAction) {
+        guard let session, !dialogOpen else { return }
+        if action == .cancel { dismiss(); return }
+        guard canvas.selection != nil else { return }
+        guard let image = canvas.export() else { showAlert("无法生成图片", "请重新框选。 "); return }
+        switch action {
+        case .copy:
+            guard let data = png(image) else { toast("复制失败"); return }
+            let paste = NSPasteboardItem()
+            paste.setData(data, forType: .png)
+            if let tiff = NSBitmapImageRep(cgImage: image).tiffRepresentation { paste.setData(tiff, forType: .tiff) }
+            let pb = NSPasteboard.general
+            pb.clearContents(); let copied = pb.writeObjects([paste])
+            dismiss(); toast(copied ? "已复制到剪贴板" : "复制失败", around: canvas.display.frame)
+        case .save:
+            guard let data = png(image) else { toast("无法生成 PNG"); return }
+            dialogOpen = true
+            session.hide()
+            let panel = NSSavePanel()
+            panel.allowedContentTypes = [.png]
+            panel.canCreateDirectories = true
+            let stamp = DateFormatter(); stamp.dateFormat = "yyyy-MM-dd HH.mm.ss"
+            panel.nameFieldStringValue = "截图 \(stamp.string(from: Date())).png"
+            panel.begin { [weak self] response in
+                guard let self else { return }
+                self.dialogOpen = false
+                guard response == .OK, let url = panel.url else { session.show(); return }
+                do { try data.write(to: url, options: .atomic); self.dismiss() }
+                catch { self.showAlert("保存失败", error.localizedDescription); session.show() }
+            }
+        case .pin:
+            let anchor = canvas.selection ?? .zero
+            dismiss()
+            pin(image, size: anchor.size, frame: canvas.display.frame, anchor: anchor.origin)
+        case .ocr:
+            let destination = canvas.display.frame
+            dismiss()
+            // Vision runs locally, away from the AppKit main thread.
+            DispatchQueue.global(qos: .userInitiated).async {
+                let request = VNRecognizeTextRequest()
+                request.recognitionLevel = .accurate
+                let supported = (try? request.supportedRecognitionLanguages()) ?? []
+                let languages = ["zh-Hans", "zh-Hant", "en-US"].filter(supported.contains)
+                if !languages.isEmpty { request.recognitionLanguages = languages }
+                let text: String?
+                do {
+                    try VNImageRequestHandler(cgImage: image, options: [:]).perform([request])
+                    text = (request.results ?? []).compactMap { $0.topCandidates(1).first?.string }.joined(separator: "\n")
+                } catch { text = nil }
+                DispatchQueue.main.async { [weak self] in
+                    guard let self else { return }
+                    if let text, !text.isEmpty {
+                        let paste = NSPasteboard.general
+                        paste.clearContents(); let copied = paste.setString(text, forType: .string)
+                        self.toast(copied ? "识别的文字已复制" : "识别成功，复制失败", around: destination)
+                    } else { self.toast(text == nil ? "文字识别失败" : "没有识别到文字", around: destination) }
+                }
+            }
+        case .cancel: break
+        }
+    }
+
+    private func dismiss() { session?.hide(); session = nil; restoreFocus() }
+    private func restoreFocus() {
+        if let previousApp, previousApp != NSRunningApplication.current { _ = previousApp.activate() }
+        previousApp = nil
+    }
+
+    private func pin(_ image: CGImage, size: CGSize, frame: CGRect, anchor: CGPoint) {
+        let factor = min(1, min(frame.width * 0.72 / max(1, size.width), frame.height * 0.72 / max(1, size.height)))
+        let w = max(86, size.width * factor), h = max(42, size.height * factor)
+        let x = max(frame.minX + 12, min(frame.maxX - w - 12, frame.minX + anchor.x))
+        let y = max(frame.minY + 12, min(frame.maxY - h - 40, frame.maxY - anchor.y - h - 27))
+        let panel = PinPanel(contentRect: CGRect(x: x, y: y, width: w, height: h),
+                             styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.title = "岚截图"; panel.level = .floating
+        panel.isFloatingPanel = true; panel.hidesOnDeactivate = false; panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.isMovableByWindowBackground = true
+        panel.minSize = NSSize(width: 86, height: 60)
+        panel.delegate = self
+        let view = NSImageView(image: NSImage(cgImage: image, size: .zero))
+        view.imageScaling = .scaleProportionallyUpOrDown
+        panel.contentView = view
+        pins.append(panel); panel.orderFrontRegardless()
+    }
+
+    @objc private func closePins() { let all = pins; all.forEach { $0.close() } }
+    func windowWillClose(_ notification: Notification) {
+        if let panel = notification.object as? NSPanel { pins.removeAll { $0 === panel } }
+    }
+
+    private func toast(_ message: String, around frame: CGRect? = nil) {
+        toastPanel?.orderOut(nil)
+        guard session == nil else { return }
+        let frame = frame ?? (NSScreen.main?.frame ?? .zero)
+        let w: CGFloat = 192, h: CGFloat = 36
+        let panel = NSPanel(contentRect: CGRect(x: frame.midX - w / 2, y: frame.minY + 96, width: w, height: h),
+                            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        panel.isOpaque = false; panel.backgroundColor = .clear; panel.level = .floating
+        panel.ignoresMouseEvents = true; panel.hidesOnDeactivate = false; panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        let label = NSTextField(labelWithString: message)
+        label.alignment = .center; label.textColor = .white; label.font = .systemFont(ofSize: 13, weight: .medium)
+        let view = NSView(frame: CGRect(x: 0, y: 0, width: w, height: h))
+        view.wantsLayer = true
+        view.layer?.cornerRadius = 9
+        view.layer?.backgroundColor = NSColor(srgbRed: 0.07, green: 0.10, blue: 0.11, alpha: 0.95).cgColor
+        label.frame = CGRect(x: 6, y: 10, width: w - 12, height: 18)
+        view.addSubview(label); panel.contentView = view
+        toastPanel = panel; panel.orderFrontRegardless()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.35) { [weak self, weak panel] in
+            panel?.orderOut(nil)
+            if self?.toastPanel === panel { self?.toastPanel = nil }
+        }
+    }
+
+    @objc private func permissionSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+    @objc private func about() {
+        showAlert("岚截图 1.0.0", "使用 macOS 原生框架取屏、标注与识别文字；不用登录，不依赖微信，无网络请求。")
+    }
+    private func showAlert(_ title: String, _ message: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert(); alert.messageText = title; alert.informativeText = message; alert.runModal()
+    }
+}
