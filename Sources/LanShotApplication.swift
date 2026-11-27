@@ -162,7 +162,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     @objc private func changeHotkey(_ item: NSMenuItem) {
         guard item.tag != shortcut else { return }
         guard hotkey.register(item.tag) else {
-            showAlert("无法设置该快捷键", "它可能已被微信、其他应用或系统占用。已有设置保持不变。")
+            showAlert("无法设置该快捷键", "它可能已被其他应用或系统占用。已有设置保持不变。")
             return
         }
         shortcut = item.tag
@@ -326,7 +326,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
     @objc private func about() {
-        showAlert("岚截图 1.0.0", "使用 macOS 原生框架取屏、标注与识别文字；不用登录，不依赖微信，无网络请求。")
+        showAlert("岚截图 1.0.0", "使用 macOS 原生框架取屏、标注与识别文字；无需登录，无网络请求。")
     }
     private func showAlert(_ title: String, _ message: String) {
         NSApp.activate(ignoringOtherApps: true)

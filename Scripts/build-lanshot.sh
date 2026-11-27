@@ -10,7 +10,7 @@ trap 'rm -rf "$BUILD"' EXIT
 APP="$BUILD/staging/岚截图.app"
 CONTENTS="$APP/Contents"
 mkdir -p "$CONTENTS/MacOS" "$CONTENTS/Resources"
-cp "$ROOT/Info.plist" "$CONTENTS/Info.plist"
+cp "$ROOT/LanShot-Info.plist" "$CONTENTS/Info.plist"
 plutil -lint "$CONTENTS/Info.plist"
 
 ARCH=${ARCH:-$(uname -m)}
@@ -18,7 +18,7 @@ case "$ARCH" in arm64|x86_64) ;; *) printf 'Unsupported architecture: %s\n' "$AR
 export MACOSX_DEPLOYMENT_TARGET=14.0
 xcrun --sdk macosx swiftc -target "$ARCH-apple-macos14.0" -module-name LanShot -O -warnings-as-errors \
     "$ROOT"/Sources/*.swift -o "$CONTENTS/MacOS/LanShot"
-xcrun --sdk macosx swift "$ROOT/Scripts/Icon.swift" "$BUILD/LanShot.iconset"
+xcrun --sdk macosx swift "$ROOT/Scripts/GenerateLanShotIcon.swift" "$BUILD/LanShot.iconset"
 iconutil -c icns "$BUILD/LanShot.iconset" -o "$CONTENTS/Resources/LanShot.icns"
 codesign --force --sign - --timestamp=none "$APP"
 codesign --verify --strict --verbose=2 "$APP"
