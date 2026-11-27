@@ -129,6 +129,7 @@ final class LanShotRollingCapture: NSObject, NSWindowDelegate {
     }
 
     private func collect(from target: AutomaticScrollTarget) async throws -> Completion {
+        var target = target
         let capture = try await ScreenGrabber.rollingCapture(displayID: displayID, rectangle: source, pixels: pixels)
         var consecutiveErrors = 0
         while !Task.isCancelled, progress.end == nil {
@@ -140,11 +141,12 @@ final class LanShotRollingCapture: NSObject, NSWindowDelegate {
                 let update = await stitcher.add(frame)
                 guard !Task.isCancelled else { return .finished }
                 consecutiveErrors = 0
-                switch progress.observe(update, now: ProcessInfo.processInfo.systemUptime) {
+                let decision = progress.observe(update, now: ProcessInfo.processInfo.systemUptime)
+                switch decision {
                 case .wait: break
-                case .scroll:
+                case .scroll, .rewind:
                     guard ScreenGrabber.hasPermission else { return .missingPermission(.screenRecording) }
-                    switch target.sendDown() {
+                    switch target.sendStep(rewind: decision == .rewind) {
                     case .sent: break
                     case .notAuthorized: return .missingPermission(.accessibility)
                     case .targetChanged: return .interrupted("滚动目标已改变，已保留截取的内容。")
@@ -154,7 +156,7 @@ final class LanShotRollingCapture: NSObject, NSWindowDelegate {
                 case let .finish(reason):
                     if !ScreenGrabber.hasPermission { return .missingPermission(.screenRecording) }
                     if !AutomaticScrollTarget.hasPermission { return .missingPermission(.accessibility) }
-                    return reason == .mismatch ? .interrupted("页面变化过大，已保留能拼接的部分。") : .finished
+                    return reason == .mismatch ? .interrupted("未找到可靠的重叠，已保留截取的部分。") : .finished
                 }
             } catch {
                 guard progress.end == nil else { break }

@@ -50,6 +50,57 @@ actor ScrollStitcher {
             guard rows >= (requireDetail ? 4 : 1) else { return nil }
             return Double(difference) / Double(detail * columns)
         }
+
+        /// Independent patches let stable content vote even when part of the viewport changes.
+        /// Accept only matches spread across the overlap, not a single logo or blank patch.
+        func patchError(against next: Signature, offset: Int, dense: Bool) -> Double? {
+            let overlap = height - abs(offset)
+            let first = max(0, offset), second = max(0, -offset)
+            let columns = 3, bands = 5
+            let columnStep = dense ? 1 : 3
+            var supportedBands = 0, supportedColumns = 0, supported = 0, textured = 0
+            var totalError = 0.0
+            for band in 0..<bands {
+                let top = band * overlap / bands, bottom = (band + 1) * overlap / bands
+                let rowStep = max(1, (bottom - top) / (dense ? 18 : 7))
+                var bandMatches = false
+                for column in 0..<columns {
+                    let left = column * width / columns, right = (column + 1) * width / columns
+                    var difference = 0, detail = 0, count = 0, detailedRows = 0
+                    var low = 255, high = 0, nextLow = 255, nextHigh = 0
+                    for y in stride(from: top + rowStep / 2, to: bottom, by: rowStep) {
+                        let a = (y + first) * width, b = (y + second) * width
+                        var rowLow = 255, rowHigh = 0, nextRowLow = 255, nextRowHigh = 0
+                        for x in stride(from: left, to: right, by: columnStep) {
+                            let i = Int(values[a + x]), j = Int(next.values[b + x])
+                            difference += abs(i - j)
+                            rowLow = min(rowLow, i); rowHigh = max(rowHigh, i)
+                            nextRowLow = min(nextRowLow, j); nextRowHigh = max(nextRowHigh, j)
+                            count += 1
+                        }
+                        let spread = max(rowHigh - rowLow, nextRowHigh - nextRowLow)
+                        detail += spread
+                        if spread >= 16 { detailedRows += 1 }
+                        low = min(low, rowLow); high = max(high, rowHigh)
+                        nextLow = min(nextLow, nextRowLow); nextHigh = max(nextHigh, nextRowHigh)
+                    }
+                    let contrast = min(high - low, nextHigh - nextLow)
+                    guard count > 0, contrast >= 24, detailedRows >= 2, detail >= 42 else { continue }
+                    textured += 1
+                    let error = Double(difference) / (Double(count) * Double(contrast))
+                    if error <= (dense ? 0.047 : 0.065) {
+                        supported += 1; totalError += error
+                        supportedColumns |= 1 << column
+                        bandMatches = true
+                    }
+                }
+                if bandMatches { supportedBands += 1 }
+            }
+            guard supportedBands >= 3, supportedColumns.nonzeroBitCount >= 2, supported >= 5,
+                  supported * 2 >= textured else { return nil }
+            return totalError / Double(supported) + 0.12 * Double(textured - supported) / Double(textured)
+        }
+
     }
 
     private var previous: Signature?
@@ -86,7 +137,10 @@ actor ScrollStitcher {
         let still = previous.error(against: signature, offset: 0, rowBudget: 80, columnStep: 1, requireDetail: false) ?? 1
         // Keep the last accepted frame as an anchor, so successive tiny movements can accumulate.
         if still < 0.012 { return .unchanged }
-        guard let shift = Self.displacement(from: previous, to: signature, unchangedError: still) else { return .noOverlap }
+        // The fallback can use stable patches when a changing header or sidebar defeats a full-frame match.
+        guard let shift = Self.displacement(from: previous, to: signature, unchangedError: still)
+                ?? Self.patchDisplacement(from: previous, to: signature) else { return .noOverlap }
+        if shift == 0 { return .unchanged }
         guard shift > 0 else { return .backward }
         let rows = min(shift, maximumHeight - height)
         guard rows > 0 else { return .limit }
@@ -121,6 +175,23 @@ actor ScrollStitcher {
         guard let best = refined.first, best.error < 0.10, best.error + 0.012 < unchangedError else { return nil }
         if let alternative = refined.first(where: { abs($0.offset - best.offset) > 2 }),
            alternative.error < max(best.error * 1.35, best.error + 0.009) { return nil }
+        return best.offset
+    }
+
+    private static func patchDisplacement(from previous: Signature, to next: Signature) -> Int? {
+        let maximum = previous.height - max(36, previous.height / 4)
+        guard maximum >= 1 else { return nil }
+        let candidates = (-maximum...maximum).compactMap { offset in
+            previous.patchError(against: next, offset: offset, dense: false).map { (offset: offset, error: $0) }
+        }.sorted { $0.error < $1.error }
+        let refined = candidates.prefix(24).compactMap { candidate in
+            previous.patchError(against: next, offset: candidate.offset, dense: true).map { (offset: candidate.offset, error: $0) }
+        }.sorted { $0.error < $1.error }
+        guard let best = refined.first, !refined.dropFirst().contains(where: {
+            abs($0.offset - best.offset) > 2 && $0.error < best.error + 0.012
+        }) else { return nil }
+        // Treat a near-zero local match as stationary only when zero itself also matches.
+        if abs(best.offset) <= 2, previous.patchError(against: next, offset: 0, dense: true) != nil { return 0 }
         return best.offset
     }
 

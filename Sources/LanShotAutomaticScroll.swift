@@ -3,7 +3,7 @@ import AppKit
 /// Schedules small scroll steps and only calls a position the end after several settled probes.
 struct ScrollProgress {
     enum End: Equatable { case interrupted, bottom, limit, mismatch }
-    enum Decision: Equatable { case wait, scroll, finish(End) }
+    enum Decision: Equatable { case wait, scroll, rewind, finish(End) }
 
     private(set) var end: End?
 
@@ -19,11 +19,25 @@ struct ScrollProgress {
     private var moved = false
     private var stationarySteps = 0
     private var firstMismatch: TimeInterval?
+    private var recoveryDeadline: TimeInterval?
+    private var retried = false
 
     init(now: TimeInterval) { nextProbe = now + 0.15 }
 
     mutating func observe(_ update: ScrollStitcher.Update, now: TimeInterval) -> Decision {
         if let end { return .finish(end) }
+        if let deadline = recoveryDeadline {
+            switch update {
+            case .limit: return finish(.limit)
+            case .unchanged, .appended:
+                guard now >= nextProbe else { return .wait }
+                recoveryDeadline = nil
+                stationarySteps = 0
+                sentStep = false
+            default:
+                return now >= deadline ? finish(.mismatch) : .wait
+            }
+        }
         switch update {
         case .limit: return finish(.limit)
         case .started:
@@ -33,13 +47,20 @@ struct ScrollProgress {
             moved = true
             stationarySteps = 0
             firstMismatch = nil
+            retried = false
         case .unchanged:
             firstMismatch = nil
         case .backward, .noOverlap:
             guard now >= nextProbe else { return .wait }
-            if let firstMismatch { return now - firstMismatch >= 0.26 ? finish(.mismatch) : .wait }
-            firstMismatch = now
-            return .wait
+            guard let firstMismatch else { self.firstMismatch = now; return .wait }
+            guard now - firstMismatch >= 0.75 else { return .wait }
+            // Undo only the last step, and only if nothing from it was stitched.
+            guard sentStep, !moved, !retried else { return finish(.mismatch) }
+            retried = true
+            self.firstMismatch = nil
+            nextProbe = now + 0.38
+            recoveryDeadline = now + 1.25
+            return .rewind
         }
         guard now >= nextProbe else { return .wait }
         if sentStep && !moved {
@@ -59,11 +80,10 @@ struct AutomaticScrollTarget {
     enum SendResult { case sent, notAuthorized, targetChanged, eventUnavailable }
 
     static var hasPermission: Bool { CGPreflightPostEventAccess() }
-    static func requestPermission() -> Bool { CGRequestPostEventAccess() }
 
     private let point: CGPoint
     private let windowID: CGWindowID
-    private let step: Int32
+    private var step: Int32
 
     init?(displayID: CGDirectDisplayID, selection: CGRect) {
         let origin = CGDisplayBounds(displayID).origin
@@ -79,14 +99,16 @@ struct AutomaticScrollTarget {
         return nil
     }
 
-    func sendDown() -> SendResult {
+    mutating func sendStep(rewind: Bool) -> SendResult {
         guard Self.hasPermission else { return .notAuthorized }
         guard Self.window(at: point) == windowID else { return .targetChanged }
-        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1, wheel1: -step, wheel2: 0, wheel3: 0)
+        guard let event = CGEvent(scrollWheelEvent2Source: nil, units: .pixel, wheelCount: 1,
+                                  wheel1: rewind ? step : -step, wheel2: 0, wheel3: 0)
         else { return .eventUnavailable }
         // WindowServer dispatches at the selection point; never move the user's pointer.
         event.location = point
         event.post(tap: .cghidEventTap)
+        if rewind { step = max(8, step / 2) }
         return .sent
     }
 

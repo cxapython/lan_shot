@@ -2,8 +2,6 @@ import AppKit
 
 @MainActor
 protocol CanvasActions: AnyObject {
-    func selected(_ canvas: CaptureCanvas)
-    func reset(_ canvas: CaptureCanvas)
     func finish(_ canvas: CaptureCanvas, as action: OutputAction)
 }
 
@@ -35,13 +33,14 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     weak var actions: CanvasActions?
     let display: DisplayShot
-    var blocked = false { didSet { if blocked { hoveredButton = nil }; updateToolbarHint(); needsDisplay = true } }
     private(set) var selection: CGRect?
     private(set) var marks = [Mark]()
     private var undoStack = [Edit]()
     private var redoStack = [Edit]()
     private var draft: CGRect?
     private var hover: CGPoint?
+    private let initialPointer: CGPoint
+    private var hasMovedPointer = false
     private var drag: Drag?
     private lazy var mosaicTextures = MosaicTextures(shot: display.shot)
     private var mosaicOptions = MosaicOptions()
@@ -73,8 +72,10 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     override var acceptsFirstResponder: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    init(display: DisplayShot) {
+    init(display: DisplayShot, initialPointer: CGPoint) {
         self.display = display
+        self.initialPointer = CGPoint(x: initialPointer.x - display.frame.minX,
+                                      y: display.frame.maxY - initialPointer.y)
         super.init(frame: display.shot.canvas)
         setupToolbar()
         mosaicPanel.isHidden = true
@@ -87,10 +88,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             self.refreshCursor()
             self.needsDisplay = true
         }
-        let mouse = NSEvent.mouseLocation
-        if display.frame.contains(mouse) {
-            hover = .init(x: mouse.x - display.frame.minX, y: display.frame.maxY - mouse.y)
-        }
+        if display.frame.contains(initialPointer) { hover = self.initialPointer }
     }
     required init?(coder: NSCoder) { nil }
 
@@ -130,7 +128,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     }
 
     private func updateToolbarHint() {
-        guard !blocked, !bar.isHidden, let hoveredButton else { toolbarHint.isHidden = true; return }
+        guard !bar.isHidden, let hoveredButton else { toolbarHint.isHidden = true; return }
         let button = convert(hoveredButton.bounds, from: hoveredButton)
         toolbarHint.show(hoveredButton.hint, button: button, below: bar.frame,
                          avoiding: mosaicPanel.isHidden ? nil : mosaicPanel.frame, within: bounds)
@@ -140,7 +138,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         guard let cg = NSGraphicsContext.current?.cgContext else { return }
         let shot = display.shot
         drawUpright(shot.image, in: bounds, on: cg)
-        let selected = blocked ? nil : (draft ?? selection ?? hover.flatMap(windowUnder))
+        let selected = draft ?? selection ?? hover.flatMap(snapTarget)
         let mask = CGMutablePath()
         mask.addRect(bounds)
         if let selected { mask.addRect(selected) }
@@ -190,12 +188,12 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             let px = shot.pixels(selected)
             let tag = "\(Int(px.width)) × \(Int(px.height)) px"
             pill(tag, at: CGPoint(x: selected.minX + 2, y: selected.minY > 27 ? selected.minY - 25 : selected.minY + 7), mono: true)
-        } else if !blocked, let p = hover, selection == nil {
+        } else if let p = hover {
             cg.setStrokeColor(NSColor.white.withAlphaComponent(0.55).cgColor)
             cg.setLineWidth(1)
             cg.move(to: .init(x: 0, y: p.y)); cg.addLine(to: .init(x: bounds.maxX, y: p.y))
             cg.move(to: .init(x: p.x, y: 0)); cg.addLine(to: .init(x: p.x, y: bounds.maxY)); cg.strokePath()
-            pill("拖拽框选 · 点击窗口 · F 全屏 · Esc 取消", at: CGPoint(x: p.x + 13, y: p.y + 15))
+            pill("拖拽框选 · 移动鼠标识别窗口 · F 全屏 · Esc 取消", at: CGPoint(x: p.x + 13, y: p.y + 15))
         }
     }
 
@@ -213,7 +211,9 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         label.draw(at: .init(x: r.minX + 7, y: r.minY + 3))
     }
 
-    private func windowUnder(_ p: CGPoint) -> CGRect? { display.windows.first(where: { $0.contains(p) }) }
+    private func snapTarget(_ p: CGPoint) -> CGRect? {
+        hasMovedPointer ? display.windows.first(where: { $0.contains(p) }) : nil
+    }
     private func point(_ event: NSEvent) -> CGPoint { convert(event.locationInWindow, from: nil).clamped(to: bounds) }
 
     private func overControls(_ p: CGPoint) -> Bool {
@@ -231,16 +231,19 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         if let frame = brushRing(at: point) { setNeedsDisplay(frame.insetBy(dx: -4, dy: -4)) }
     }
 
-    override func mouseEntered(with event: NSEvent) { mouseMoved(with: event) }
+    override func mouseEntered(with event: NSEvent) { updateHover(at: point(event)) }
     override func mouseMoved(with event: NSEvent) {
-        guard !blocked else { NSCursor.arrow.set(); return }
+        let p = point(event)
+        // Showing the overlay can deliver a tracking event at the original mouse location.
+        if !hasMovedPointer && hypot(p.x - initialPointer.x, p.y - initialPointer.y) >= 1 { hasMovedPointer = true }
+        updateHover(at: p)
+    }
+
+    private func updateHover(at p: CGPoint) {
         invalidateRing(at: hover)
-        hover = point(event)
-        invalidateRing(at: hover)
-        if selection == nil, !((window?.isKeyWindow) ?? true) {
-            window?.makeKey(); window?.makeFirstResponder(self)
-        }
-        selectionCursor(at: hover!).set()
+        hover = p
+        invalidateRing(at: p)
+        selectionCursor(at: p).set()
         if selection == nil { needsDisplay = true }
     }
     override func mouseExited(with event: NSEvent) {
@@ -255,7 +258,6 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     override func cursorUpdate(with event: NSEvent) { selectionCursor(at: point(event)).set() }
 
     func selectionCursor(at p: CGPoint) -> NSCursor {
-        if blocked { return .arrow }
         if case .move = drag { return .closedHand }
         if case .moveText = drag { return .closedHand }
         if case let .resize(_, _, edges) = drag { return resizeCursor(edges) }
@@ -284,14 +286,13 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         return .resizeUpDown
     }
 
-    private func refreshCursor() {
+    func refreshCursor() {
         guard let window, window.isVisible, window.frame.contains(NSEvent.mouseLocation) else { return }
         let p = convert(window.mouseLocationOutsideOfEventStream, from: nil)
         selectionCursor(at: p).set()
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard !blocked else { return }
         commitText()
         window?.makeKey(); window?.makeFirstResponder(self)
         let p = point(event)
@@ -315,16 +316,16 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
             } else { return }
             // A new drag outside the existing box replaces it; a stray click does not.
             drag = .new(p, nil)
-        } else { drag = .new(p, windowUnder(p)) }
+        } else { drag = .new(p, snapTarget(p)) }
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard !blocked, let drag else { return }
+        guard let drag else { return }
         let p = point(event)
         switch drag {
         case let .new(start, _):
             guard draft != nil || hypot(start.x - p.x, start.y - p.y) >= 4 else { return }
-            if selection != nil { clearSelection(notify: false) }
+            if selection != nil { clearSelection(resetDrag: false) }
             draft = CGRect(corner: start, to: p)
         case let .move(start, initial):
             let x = min(max(initial.minX + p.x - start.x, bounds.minX), bounds.maxX - initial.width)
@@ -356,7 +357,6 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
     }
 
     override func mouseUp(with event: NSEvent) {
-        guard !blocked else { return }
         mouseDragged(with: event)
         hover = point(event)
         guard let drag else { return }
@@ -365,7 +365,6 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         case let .new(_, snapped):
             if let r = draft, r.width >= 5 && r.height >= 5 { select(r) }
             else if draft == nil, let snapped { select(snapped) }
-            else if selection == nil { actions?.reset(self) }
             draft = nil
         case let .annotation(mark):
             if mark.tool == .mosaic {
@@ -384,7 +383,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
 
     override func rightMouseDown(with event: NSEvent) {
         if textField != nil { closeText() }
-        else if selection != nil { clearSelection(notify: true) }
+        else if selection != nil { clearSelection(resetDrag: true) }
         else { actions?.finish(self, as: .cancel) }
     }
     override var mouseDownCanMoveWindow: Bool { false }
@@ -395,17 +394,16 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         refreshToolbar()
         needsLayout = true
         layoutSubtreeIfNeeded()
-        actions?.selected(self)
         refreshCursor()
         needsDisplay = true
     }
 
-    private func clearSelection(notify: Bool) {
+    private func clearSelection(resetDrag: Bool) {
         selection = nil
         marks.removeAll(); undoStack.removeAll(); redoStack.removeAll()
         tool = .select; bar.isHidden = true; mosaicPanel.isHidden = true
         hoveredButton = nil; updateToolbarHint()
-        if notify { drag = nil; draft = nil; actions?.reset(self); refreshCursor() }
+        if resetDrag { drag = nil; draft = nil; refreshCursor() }
         needsDisplay = true
     }
 

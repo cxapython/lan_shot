@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import ImageIO
 
 @MainActor
@@ -13,6 +14,75 @@ func runSelfTest() -> Int32 {
         ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return Array(UnsafeBufferPointer(start: ctx.data!.assumingMemoryBound(to: UInt8.self), count: 4))
     }
+    func testCaptureDisplayTarget() throws {
+        let primary = CaptureDisplay(id: 1, frame: CGRect(x: 0, y: 0, width: 1440, height: 900))
+        let left = CaptureDisplay(id: 2, frame: CGRect(x: -1920, y: -120, width: 1920, height: 1080))
+        let above = CaptureDisplay(id: 3, frame: CGRect(x: 0, y: 900, width: 1024, height: 768))
+        let displays = [left, primary, above]
+        func target(_ x: CGFloat, _ y: CGFloat) -> CaptureDisplay? {
+            CaptureDisplay.target(at: CGPoint(x: x, y: y), in: displays, fallbackID: primary.id)
+        }
+        try check(target(-10, 50) == left && target(20, 901) == above && target(800, 600) == primary,
+                  "capture targets only the display under the pointer, including negative and stacked coordinates")
+        try check(target(2000, 1300) == primary &&
+                  CaptureDisplay.target(at: .zero, in: [], fallbackID: primary.id) == nil,
+                  "unmapped pointer positions use the primary display and an empty desktop has no target")
+    }
+    func testCaptureShortcuts() throws {
+        func key(_ code: Int, _ characters: String, flags: NSEvent.ModifierFlags = []) -> NSEvent {
+            NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: 0,
+                             context: nil, characters: characters, charactersIgnoringModifiers: characters,
+                             isARepeat: false, keyCode: UInt16(code))!
+        }
+        try check(CaptureShortcut.record(key(kVK_ANSI_A, "a")) == nil &&
+                  CaptureShortcut.record(key(kVK_ANSI_A, "A", flags: .shift)) == nil,
+                  "recording does not accept unmodified typing or Shift alone")
+        let letter = CaptureShortcut.record(key(kVK_ANSI_A, "A", flags: [.control, .shift]))
+        try check(CaptureShortcut.standard.matches(letter) && letter?.keyName.isEmpty == false,
+                  "recording maps a regular key to its physical code and display name")
+        let f6 = String(UnicodeScalar(NSF6FunctionKey)!)
+        guard let custom = CaptureShortcut.record(key(kVK_F6, f6, flags: [.command, .shift, .option, .function, .capsLock])) else {
+            throw Failure(message: "recording supports modified function keys")
+        }
+        try check(custom.displayName == "⌥⇧⌘F6" && custom.code == UInt32(kVK_F6) &&
+                  custom.modifiers == UInt32(optionKey | shiftKey | cmdKey),
+                  "recording ignores incidental modifier flags and labels the key")
+
+        let suite = "LanShot.ShortcutTest.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let presets = CaptureShortcut.presets
+        var attempts: [CaptureShortcut] = []
+        var blocked: CaptureShortcut?
+        func makeSettings() -> CaptureShortcutSettings {
+            CaptureShortcutSettings(defaults: defaults) { item in
+                attempts.append(item)
+                return !item.matches(blocked)
+            }
+        }
+
+        defaults.set(2, forKey: "captureHotKey")
+        let settings = makeSettings()
+        settings.activate()
+        try check(settings.active == presets[2], "existing preset preferences still work")
+        try check(settings.select(custom) && settings.active == custom, "a custom shortcut takes effect immediately")
+        let relaunched = makeSettings()
+        relaunched.activate()
+        try check(relaunched.active == custom, "the custom shortcut survives relaunch")
+        blocked = .standard
+        try check(!relaunched.select(.standard) && !relaunched.restoreDefault() && relaunched.active == custom &&
+                  makeSettings().preferred == custom, "an occupied combination cannot replace the live or saved shortcut")
+
+        blocked = custom
+        attempts.removeAll()
+        let fallback = makeSettings()
+        fallback.activate()
+        try check(attempts == [custom, .standard] && fallback.active == .standard && fallback.preferred == custom &&
+                  makeSettings().preferred == custom, "a startup fallback does not overwrite the saved custom shortcut")
+        attempts.removeAll()
+        try check(fallback.restoreDefault() && makeSettings().preferred == .standard && attempts.isEmpty,
+                  "reset clears the stored choice without re-registering an already active default")
+    }
     func testPermissionPrompts() throws {
         let rolling = CapturePermission.accessibility.makeAlert(retainedImage: true)
         try check(rolling.messageText == "需要辅助功能权限", "the rolling prompt identifies the missing permission")
@@ -21,6 +91,30 @@ func runSelfTest() -> Int32 {
         let capture = CapturePermission.screenRecording.makeAlert(retainedImage: false)
         try check(capture.messageText == "需要屏幕录制权限" && !capture.informativeText.contains("仍可复制"),
                   "a failed initial screenshot prompts for screen recording without claiming to have an image")
+
+        let window = LanShotControlWindow()
+        defer { window.close() }
+        guard let content = window.contentView else { throw Failure(message: "startup permissions window has content") }
+        let buttons = content.subviews.compactMap { $0 as? NSButton }
+        guard let screenSettings = buttons.first(where: { $0.title == "打开屏幕录制设置" }),
+              let scrollSettings = buttons.first(where: { $0.title == "打开辅助功能设置" }) else {
+            throw Failure(message: "startup permissions window provides separate permission actions")
+        }
+        var actions: [String] = []
+        window.onPermissionSettings = { actions.append("screen") }
+        window.onScrollPermissionSettings = { actions.append("scroll") }
+        window.onCapture = { actions.append("capture") }
+        content.layoutSubtreeIfNeeded()
+        try check(!screenSettings.frame.intersects(scrollSettings.frame), "permission actions fit side by side")
+        screenSettings.performClick(nil)
+        scrollSettings.performClick(nil)
+        window.update(permissionGranted: true, scrollPermissionGranted: false, shortcut: "⌃⇧A")
+        try check(screenSettings.title == "开始截图" && !scrollSettings.isHidden,
+                  "missing accessibility permission does not block regular screenshots")
+        screenSettings.performClick(nil)
+        window.update(permissionGranted: true, scrollPermissionGranted: true, shortcut: "⌃⇧A")
+        try check(scrollSettings.isHidden && actions == ["screen", "scroll", "capture"],
+                  "the permission window updates independently and routes each action correctly")
     }
     func testScrollProgress() throws {
         var progress = ScrollProgress(now: 10)
@@ -34,7 +128,24 @@ func runSelfTest() -> Int32 {
         try check(progress.observe(.appended(800), now: 12.5) == .finish(.bottom), "the bottom never sends another scroll")
         var lost = ScrollProgress(now: 0)
         try check(lost.observe(.noOverlap, now: 0.2) == .wait, "transient mismatches can settle without stopping")
-        try check(lost.observe(.noOverlap, now: 0.5) == .finish(.mismatch), "persistent mismatch finalizes without adding an incomplete seam")
+        try check(lost.observe(.noOverlap, now: 0.5) == .wait, "a slow redraw does not end the capture")
+        try check(lost.observe(.noOverlap, now: 1.0) == .finish(.mismatch), "without a previous step there is nothing to rewind")
+        var retry = ScrollProgress(now: 0)
+        try check(retry.observe(.unchanged, now: 0.2) == .scroll, "recovery starts from a known good position")
+        try check(retry.observe(.noOverlap, now: 0.6) == .wait, "wait for the overlap to settle")
+        try check(retry.observe(.noOverlap, now: 1.4) == .rewind, "rewind an unmatched step once")
+        var stranded = retry
+        try check(stranded.observe(.backward, now: 2.7) == .finish(.mismatch), "failed rewind preserves the last valid image")
+        var stopped = retry
+        stopped.stop()
+        try check(stopped.observe(.unchanged, now: 1.9) == .finish(.interrupted), "Esc never sends a recovery scroll")
+        try check(retry.observe(.unchanged, now: 1.5) == .wait, "do not retry while the rewind is settling")
+        try check(retry.observe(.unchanged, now: 1.9) == .scroll, "a validated anchor resumes with a smaller step")
+        try check(retry.observe(.noOverlap, now: 2.3) == .wait && retry.observe(.noOverlap, now: 3.1) == .finish(.mismatch),
+                  "the same interruption never loops")
+        var late = ScrollProgress(now: 0)
+        try check(late.observe(.unchanged, now: 0.2) == .scroll && late.observe(.noOverlap, now: 0.6) == .wait &&
+                  late.observe(.appended(620), now: 1.12) == .scroll, "a late matching frame avoids a rewind")
         var limited = ScrollProgress(now: 0)
         try check(limited.observe(.limit, now: 0.01) == .finish(.limit), "reaching the size cap immediately finalizes the long capture")
         try check(limited.observe(.unchanged, now: 1) == .finish(.limit), "the size cap never sends another scroll")
@@ -69,10 +180,44 @@ func runSelfTest() -> Int32 {
         func frame(_ offset: Int) -> CGImage {
             page.cropping(to: CGRect(x: 0, y: offset, width: width, height: viewport))!
         }
+        func frameWithOverlay(_ offset: Int, alternate: Bool = false) -> CGImage {
+            let canvas = bitmap(width, viewport)!
+            canvas.draw(frame(offset), in: CGRect(x: 0, y: 0, width: width, height: viewport))
+            // Fixed/animated column with much greater contrast than the page itself.
+            canvas.setFillColor(gray(alternate ? 0.07 : 0.18))
+            canvas.fill(CGRect(x: 241, y: 0, width: 119, height: viewport))
+            canvas.setFillColor(gray(0.91))
+            for row in stride(from: alternate ? 12 : 5, to: viewport, by: alternate ? 21 : 35) {
+                canvas.fill(CGRect(x: 260, y: row, width: 80, height: 9))
+            }
+            return canvas.makeImage()!
+        }
         var failure: Error?
         var completed = false
         Task { @MainActor in
             do {
+                let overlay = ScrollStitcher()
+                _ = await overlay.add(frameWithOverlay(0))
+                let changedOverlay = await overlay.add(frameWithOverlay(0, alternate: true))
+                try check(changedOverlay == .unchanged, "an animated sidebar does not count as page motion")
+                let overlayScroll = await overlay.add(frameWithOverlay(113, alternate: true))
+                try check(overlayScroll == .appended(viewport + 113), "independent patches find the exact seam under a changing sidebar")
+                let distractor = await overlay.add(frameWithOverlay(1000))
+                try check(distractor == .noOverlap, "a fixed region alone cannot produce a false seam")
+                guard let composite = await overlay.image() else { throw Failure(message: "a clear body overlap produces a result") }
+                let body = CGRect(x: 0, y: 0, width: 240, height: viewport + 113)
+                try check(png(composite.cropping(to: body)!) == png(page.cropping(to: body)!), "page body agrees pixel for pixel across the recovered seam")
+                @MainActor func frameWithHeader(_ offset: Int) -> CGImage {
+                    let canvas = bitmap(width, viewport)!
+                    canvas.draw(frame(offset), in: CGRect(x: 0, y: 0, width: width, height: viewport))
+                    canvas.setFillColor(gray(0.12)); canvas.fill(CGRect(x: 0, y: viewport - 39, width: width, height: 39))
+                    canvas.setFillColor(gray(0.95)); canvas.fill(CGRect(x: 12, y: viewport - 27, width: 290, height: 11))
+                    return canvas.makeImage()!
+                }
+                let header = ScrollStitcher()
+                _ = await header.add(frameWithHeader(0))
+                let underHeader = await header.add(frameWithHeader(67))
+                try check(underHeader == .appended(viewport + 67), "a fixed toolbar does not derail the scrolling body")
                 let stitcher = ScrollStitcher()
                 let start = await stitcher.add(frame(0))
                 try check(start == .started(viewport), "first scroll frame starts a result")
@@ -262,10 +407,16 @@ func runSelfTest() -> Int32 {
 
         let full = CGRect(x: 0, y: 0, width: 900, height: 650)
         let win = CGRect(x: 90, y: 80, width: 500, height: 300)
-        let display = DisplayShot(frame: full, shot: Shot(image: shot.image, size: full.size), windows: [win])
-        let session = CaptureSession(displays: [display])
-        let view = session.canvases[0]
-        let window = session.windows[0]
+        let background = bitmap(Int(full.width), Int(full.height))!
+        background.setFillColor(NSColor.white.cgColor)
+        background.fill(full)
+        let start = CGPoint(x: 100, y: 100)
+        let display = DisplayShot(target: CaptureDisplay(id: 1, frame: full),
+                                  shot: Shot(image: background.makeImage()!, size: full.size), windows: [win])
+        let session = CaptureSession(display: display, initialPointer: CGPoint(x: start.x, y: full.height - start.y))
+        let view = session.canvas
+        let window = session.window
+        try check(window.frame == full && window.contentView === view, "session creates one overlay for its target display")
         func mouse(_ type: NSEvent.EventType, _ p: CGPoint) -> NSEvent {
             NSEvent.mouseEvent(with: type, location: .init(x: p.x, y: full.height - p.y), modifierFlags: [], timestamp: 0,
                                windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)!
@@ -274,9 +425,25 @@ func runSelfTest() -> Int32 {
             NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: flags, timestamp: 0, windowNumber: window.windowNumber,
                              context: nil, characters: character, charactersIgnoringModifiers: character, isARepeat: false, keyCode: code)!
         }
-        let start = CGPoint(x: 100, y: 100)
+        func windowBrightness() -> CGFloat? {
+            guard let bitmap = view.bitmapImageRepForCachingDisplay(in: full) else { return nil }
+            view.cacheDisplay(in: full, to: bitmap)
+            return bitmap.colorAt(x: bitmap.pixelsWide * 4 / 9, y: bitmap.pixelsHigh / 2)?.usingColorSpace(.deviceRGB)?.redComponent
+        }
+        view.mouseEntered(with: mouse(.mouseMoved, start))
+        view.mouseMoved(with: mouse(.mouseMoved, start))
+        guard let dimmed = windowBrightness() else { throw Failure(message: "initial mask renders") }
+        try check(dimmed < 0.90 && view.selection == nil && view.export() == nil,
+                  "opening over a window dims it rather than preselecting it")
         view.mouseDown(with: mouse(.leftMouseDown, start)); view.mouseUp(with: mouse(.leftMouseUp, start))
-        try check(view.selection == win, "click selects window bounds")
+        try check(view.selection == nil, "a stationary click does not snap to the startup window")
+        let overWindow = CGPoint(x: 120, y: 110)
+        view.mouseMoved(with: mouse(.mouseMoved, overWindow))
+        guard let highlighted = windowBrightness() else { throw Failure(message: "window highlight renders") }
+        try check(highlighted > dimmed + 0.15 && view.selection == nil,
+                  "moving over a window highlights it without committing a selection")
+        view.mouseDown(with: mouse(.leftMouseDown, overWindow)); view.mouseUp(with: mouse(.leftMouseUp, overWindow))
+        try check(view.selection == win, "click commits the highlighted window bounds")
         let border = view.subviews.first!
         try check(!border.isHidden && border.frame.width > 400 && border.frame.width < full.width, "toolbar measured and visible")
         let center = CGPoint(x: win.midX, y: win.midY)
@@ -423,6 +590,11 @@ func runSelfTest() -> Int32 {
         try check(view.selection == nil && view.marks.isEmpty, "right-click clears select and marks")
         view.mouseDown(with: mouse(.leftMouseDown, start)); view.mouseDragged(with: mouse(.leftMouseDragged, end)); view.mouseUp(with: mouse(.leftMouseUp, end))
         try check(view.selection == CGRect(corner: start, to: end), "drag overrides window snapping")
+        view.rightMouseDown(with: mouse(.rightMouseDown, start))
+        let outside = CGPoint(x: full.width + 180, y: 215)
+        view.mouseDown(with: mouse(.leftMouseDown, start)); view.mouseDragged(with: mouse(.leftMouseDragged, outside)); view.mouseUp(with: mouse(.leftMouseUp, outside))
+        try check(view.selection == CGRect(corner: start, to: CGPoint(x: full.width, y: outside.y)),
+                  "a drag across the display edge stops at the selected screen boundary")
         view.keyDown(with: key("f", 3))
         try check(view.selection == full, "F selects whole display")
         if let url = ProcessInfo.processInfo.environment["LANSHOT_TEST_PREVIEW"] {
@@ -439,7 +611,7 @@ func runSelfTest() -> Int32 {
             }
         }
     }
-    do { try test(); try testRecognition(); try testPermissionPrompts(); try testScrollProgress(); try testScrollStitching(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic styles/masks/ranges, PNG, selection, toolbar, tool cursors, text dragging, undo/redo, export dispatch, Vision OCR, one-click copy, selective copying, scrolling stitches, exact size limits, automatic and Esc stop, permission prompts, hover hints and translation dispatch"); return 0 }
+    do { try test(); try testRecognition(); try testCaptureDisplayTarget(); try testCaptureShortcuts(); try testPermissionPrompts(); try testScrollProgress(); try testScrollStitching(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic styles/masks/ranges, PNG, single-display capture targeting, deferred window highlighting, selection, toolbar, tool cursors, text dragging, undo/redo, export dispatch, Vision OCR, one-click copy, selective copying, scrolling stitches, exact size limits, adaptive scroll recovery, Esc stop, permission prompts, shortcut recording and preferences, hover hints and translation dispatch"); return 0 }
     catch let failure as Failure { print("FAIL: \(failure.message)"); return 1 }
     catch { print("FAIL: \(error)"); return 1 }
 }

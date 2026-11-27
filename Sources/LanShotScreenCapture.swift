@@ -2,18 +2,20 @@ import AppKit
 import CoreGraphics
 import ScreenCaptureKit
 
-struct DisplayShot {
+struct CaptureDisplay: Equatable {
+    let id: CGDirectDisplayID
     let frame: CGRect  // AppKit global coordinates, bottom-left origin.
+
+    static func target(at point: CGPoint, in displays: [Self], fallbackID: CGDirectDisplayID) -> Self? {
+        displays.first { $0.frame.contains(point) } ?? displays.first { $0.id == fallbackID } ?? displays.first
+    }
+}
+
+struct DisplayShot {
+    let target: CaptureDisplay
     let shot: Shot
     let windows: [CGRect]  // Window Server rectangles relative to this display, top-left origin.
-    let displayID: CGDirectDisplayID?
-
-    init(frame: CGRect, shot: Shot, windows: [CGRect], displayID: CGDirectDisplayID? = nil) {
-        self.frame = frame
-        self.shot = shot
-        self.windows = windows
-        self.displayID = displayID
-    }
+    var frame: CGRect { target.frame }
 }
 
 @MainActor
@@ -25,40 +27,38 @@ struct ScreenGrabber {
         !hasPermission || (error as? SCStreamError)?.code == .userDeclined
     }
 
-    static func grab() async throws -> [DisplayShot] {
-        let screens: [(CGDirectDisplayID, CGRect)] = NSScreen.screens.compactMap { screen in
-            guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
-            return (n.uint32Value, screen.frame)
+    static var displays: [CaptureDisplay] {
+        NSScreen.screens.compactMap { screen in
+            guard let number = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }
+            return CaptureDisplay(id: number.uint32Value, frame: screen.frame)
         }
-        let windows = windowFrames()
+    }
+
+    static func targetDisplay(at point: CGPoint) -> CaptureDisplay? {
+        CaptureDisplay.target(at: point, in: displays, fallbackID: CGMainDisplayID())
+    }
+
+    static func grab(on target: CaptureDisplay) async throws -> DisplayShot {
         let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
-        var result = [DisplayShot]()
-        var lastError: Error?
-        for (id, frame) in screens {
-            guard let display = content.displays.first(where: { $0.displayID == id }) else { continue }
-            // Exclude this app's pinned images, without hiding or changing other applications.
-            let excluded = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
-            let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
-            let config = SCStreamConfiguration()
-            config.width = max(1, Int((frame.width * CGFloat(filter.pointPixelScale)).rounded()))
-            config.height = max(1, Int((frame.height * CGFloat(filter.pointPixelScale)).rounded()))
-            config.showsCursor = false
-            config.captureResolution = .best
-            do {
-                let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
-                let origin = CGDisplayBounds(id).origin
-                let localBounds = CGRect(origin: .zero, size: frame.size)
-                let localWindows = windows.compactMap { rect -> CGRect? in
-                    let r = rect.offsetBy(dx: -origin.x, dy: -origin.y).intersection(localBounds)
-                    return r.isNull || r.width < 16 || r.height < 16 ? nil : r
-                }
-                result.append(DisplayShot(frame: frame, shot: Shot(image: image, size: frame.size), windows: localWindows, displayID: id))
-            } catch { lastError = error }
+        guard let display = content.displays.first(where: { $0.displayID == target.id }), displays.contains(target) else {
+            throw unavailableDisplay()
         }
-        if result.isEmpty {
-            throw lastError ?? NSError(domain: "LanShot", code: 1, userInfo: [NSLocalizedDescriptionKey: "没有可截图的显示器。"])
-        }
-        return result
+        let windows = windowFrames(on: target)
+        // Exclude this app's pinned images without hiding other applications.
+        let excluded = content.applications.filter { $0.processID == ProcessInfo.processInfo.processIdentifier }
+        let filter = SCContentFilter(display: display, excludingApplications: excluded, exceptingWindows: [])
+        let config = SCStreamConfiguration()
+        config.width = max(1, Int((target.frame.width * CGFloat(filter.pointPixelScale)).rounded()))
+        config.height = max(1, Int((target.frame.height * CGFloat(filter.pointPixelScale)).rounded()))
+        config.showsCursor = false
+        config.captureResolution = .best
+        let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+        guard displays.contains(target) else { throw unavailableDisplay() }
+        return DisplayShot(target: target, shot: Shot(image: image, size: target.frame.size), windows: windows)
+    }
+
+    private static func unavailableDisplay() -> NSError {
+        NSError(domain: "LanShot", code: 1, userInfo: [NSLocalizedDescriptionKey: "截图所在的屏幕已变更，请重新按快捷键。"])
     }
 
     static func rollingCapture(displayID: CGDirectDisplayID, rectangle: CGRect, pixels: CGRect) async throws -> RollingScreenCapture {
@@ -84,7 +84,9 @@ struct ScreenGrabber {
         return RollingScreenCapture(filter: filter, configuration: configuration)
     }
 
-    private static func windowFrames() -> [CGRect] {
+    private static func windowFrames(on target: CaptureDisplay) -> [CGRect] {
+        let origin = CGDisplayBounds(target.id).origin
+        let bounds = CGRect(origin: .zero, size: target.frame.size)
         let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
             as? [[String: Any]] ?? []
         return windows.compactMap { entry in
@@ -94,7 +96,8 @@ struct ScreenGrabber {
                   let values = entry[kCGWindowBounds as String] as? NSDictionary,
                   let rectangle = CGRect(dictionaryRepresentation: values as CFDictionary),
                   rectangle.width > 30, rectangle.height > 25 else { return nil }
-            return rectangle
+            let local = rectangle.offsetBy(dx: -origin.x, dy: -origin.y).intersection(bounds)
+            return local.width >= 16 && local.height >= 16 ? local : nil
         }
     }
 }

@@ -14,8 +14,11 @@ struct Entry {
             if !ScreenGrabber.hasPermission { print("Screen Recording: not granted"); exit(2) }
             Task {
                 do {
-                    let displays = try await ScreenGrabber.grab()
-                    for display in displays { print("Screen Recording: \(display.shot.image.width)×\(display.shot.image.height); \(display.windows.count) windows") }
+                    guard let target = ScreenGrabber.targetDisplay(at: NSEvent.mouseLocation) else {
+                        print("Screen Recording: no display found"); exit(1)
+                    }
+                    let display = try await ScreenGrabber.grab(on: target)
+                    print("Screen Recording: \(display.shot.image.width)×\(display.shot.image.height); \(display.windows.count) windows")
                     exit(0)
                 } catch { print("ScreenCaptureKit: \(error)"); exit(1) }
             }
