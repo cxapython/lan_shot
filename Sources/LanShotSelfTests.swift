@@ -13,6 +13,15 @@ func runSelfTest() -> Int32 {
         ctx.draw(cropped, in: CGRect(x: 0, y: 0, width: 1, height: 1))
         return Array(UnsafeBufferPointer(start: ctx.data!.assumingMemoryBound(to: UInt8.self), count: 4))
     }
+    func testPermissionPrompts() throws {
+        let rolling = CapturePermission.accessibility.makeAlert(retainedImage: true)
+        try check(rolling.messageText == "需要辅助功能权限", "the rolling prompt identifies the missing permission")
+        try check(rolling.informativeText.contains("已截取的内容仍可复制或保存"), "the prompt preserves the long capture")
+        try check(rolling.buttons.map(\.title) == ["打开系统设置", "稍后"], "the prompt can open settings or be deferred")
+        let capture = CapturePermission.screenRecording.makeAlert(retainedImage: false)
+        try check(capture.messageText == "需要屏幕录制权限" && !capture.informativeText.contains("仍可复制"),
+                  "a failed initial screenshot prompts for screen recording without claiming to have an image")
+    }
     func testScrollProgress() throws {
         var progress = ScrollProgress(now: 10)
         try check(progress.observe(.started(500), now: 10) == .wait, "automatic scrolling waits for the initial frame")
@@ -21,11 +30,22 @@ func runSelfTest() -> Int32 {
         try check(progress.observe(.unchanged, now: 10.6) == .scroll, "automatic scrolling continues after a successful stitch")
         try check(progress.observe(.unchanged, now: 11.0) == .scroll, "one stationary probe is not treated as the bottom")
         try check(progress.observe(.unchanged, now: 11.4) == .scroll, "two stationary probes are not treated as the bottom")
-        try check(progress.observe(.unchanged, now: 11.8) == .finish, "the bottom opens a preview after three stationary probes")
+        try check(progress.observe(.unchanged, now: 11.8) == .finish(.bottom), "the bottom opens a preview after three stationary probes")
+        try check(progress.observe(.appended(800), now: 12.5) == .finish(.bottom), "the bottom never sends another scroll")
         var lost = ScrollProgress(now: 0)
         try check(lost.observe(.noOverlap, now: 0.2) == .wait, "transient mismatches can settle without stopping")
-        try check(lost.observe(.noOverlap, now: 0.5) == .manual, "persistent mismatch pauses rather than creating an incomplete seam")
-        try check(lost.observe(.limit, now: 0.6) == .finish, "reaching the size cap immediately finalizes the long capture")
+        try check(lost.observe(.noOverlap, now: 0.5) == .finish(.mismatch), "persistent mismatch finalizes without adding an incomplete seam")
+        var limited = ScrollProgress(now: 0)
+        try check(limited.observe(.limit, now: 0.01) == .finish(.limit), "reaching the size cap immediately finalizes the long capture")
+        try check(limited.observe(.unchanged, now: 1) == .finish(.limit), "the size cap never sends another scroll")
+        var early = ScrollProgress(now: 0)
+        early.stop()
+        try check(early.observe(.started(500), now: 0.1) == .finish(.interrupted), "Esc before the first frame prevents any scroll")
+        var interrupted = ScrollProgress(now: 0)
+        try check(interrupted.observe(.unchanged, now: 0.2) == .scroll, "an in-progress capture can send scroll steps")
+        interrupted.stop()
+        try check(interrupted.observe(.appended(600), now: 0.7) == .finish(.interrupted), "Esc keeps a late stitched frame without sending another scroll")
+        try check(interrupted.observe(.unchanged, now: 1.2) == .finish(.interrupted), "Esc finalization is sticky")
     }
     func testScrollStitching() throws {
         let width = 360, pageHeight = 1_500, viewport = 260
@@ -74,11 +94,18 @@ func runSelfTest() -> Int32 {
                 let expected = page.cropping(to: CGRect(x: 0, y: 0, width: width, height: viewport + 181))!
                 try check(image.width == expected.width && image.height == expected.height && png(image) == png(expected),
                           "stitched result matches original page exactly, with no missing or duplicate rows")
-                let limited = ScrollStitcher(pixelBudget: width * (viewport + 30))
-                _ = await limited.add(frame(0))
-                let limit = await limited.add(frame(42))
-                let partial = await limited.image()
-                try check(limit == .limit && partial?.height == viewport, "length limit preserves the accepted image")
+                for limited in [ScrollStitcher(pixelBudget: width * (viewport + 30)), ScrollStitcher(rowLimit: viewport + 30)] {
+                    _ = await limited.add(frame(0))
+                    let limit = await limited.add(frame(42))
+                    guard let partial = await limited.image() else { throw Failure(message: "length limit preserves the result") }
+                    let cropped = page.cropping(to: CGRect(x: 0, y: 0, width: width, height: viewport + 30))!
+                    try check(limit == .limit && partial.height == cropped.height && png(partial) == png(cropped),
+                              "each size limit clips the final strip at the exact row")
+                }
+                let fullAtStart = ScrollStitcher(rowLimit: viewport)
+                let firstAtLimit = await fullAtStart.add(frame(0))
+                let accepted = await fullAtStart.image()
+                try check(firstAtLimit == .limit && accepted?.height == viewport, "a full first frame is saved without scrolling")
             } catch { failure = error }
             completed = true
         }
@@ -412,7 +439,7 @@ func runSelfTest() -> Int32 {
             }
         }
     }
-    do { try test(); try testRecognition(); try testScrollProgress(); try testScrollStitching(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic styles/masks/ranges, PNG, selection, toolbar, tool cursors, text dragging, undo/redo, export dispatch, Vision OCR, one-click copy, selective copying, scrolling stitches, automatic stop, hover hints and translation dispatch"); return 0 }
+    do { try test(); try testRecognition(); try testPermissionPrompts(); try testScrollProgress(); try testScrollStitching(); print("PASS: Retina crop, bitmap orientation, annotation, text, mosaic styles/masks/ranges, PNG, selection, toolbar, tool cursors, text dragging, undo/redo, export dispatch, Vision OCR, one-click copy, selective copying, scrolling stitches, exact size limits, automatic and Esc stop, permission prompts, hover hints and translation dispatch"); return 0 }
     catch let failure as Failure { print("FAIL: \(failure.message)"); return 1 }
     catch { print("FAIL: \(error)"); return 1 }
 }

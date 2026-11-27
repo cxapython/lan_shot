@@ -59,14 +59,21 @@ actor ScrollStitcher {
     private let pixelBudget: Int
     private let rowLimit: Int
 
-    init(pixelBudget: Int = 32_000_000, rowLimit: Int = 30_000) {
+    static let defaultPixelBudget = 32_000_000
+    static let defaultRowLimit = 30_000
+
+    static func maximumHeight(forWidth width: Int, pixelBudget: Int = defaultPixelBudget, rowLimit: Int = defaultRowLimit) -> Int {
+        min(rowLimit, pixelBudget / width)
+    }
+
+    init(pixelBudget: Int = defaultPixelBudget, rowLimit: Int = defaultRowLimit) {
         self.pixelBudget = pixelBudget
         self.rowLimit = rowLimit
     }
 
     func add(_ image: CGImage) -> Update {
         guard image.width >= 32, image.height >= 48 else { return .noOverlap }
-        let maximumHeight = min(rowLimit, pixelBudget / image.width)
+        let maximumHeight = Self.maximumHeight(forWidth: image.width, pixelBudget: pixelBudget, rowLimit: rowLimit)
         guard image.height <= maximumHeight else { return .limit }
         if let first = bands.first, first.width != image.width || first.height != image.height { return .noOverlap }
         guard let signature = Signature(image) else { return .noOverlap }
@@ -74,24 +81,25 @@ actor ScrollStitcher {
             self.previous = signature
             width = image.width; height = image.height
             bands.append(image)
-            return .started(height)
+            return height == maximumHeight ? .limit : .started(height)
         }
         let still = previous.error(against: signature, offset: 0, rowBudget: 80, columnStep: 1, requireDetail: false) ?? 1
         // Keep the last accepted frame as an anchor, so successive tiny movements can accumulate.
         if still < 0.012 { return .unchanged }
         guard let shift = Self.displacement(from: previous, to: signature, unchangedError: still) else { return .noOverlap }
         guard shift > 0 else { return .backward }
-        guard height <= maximumHeight - shift else { return .limit }
-        let rect = CGRect(x: 0, y: image.height - shift, width: width, height: shift)
+        let rows = min(shift, maximumHeight - height)
+        guard rows > 0 else { return .limit }
+        let rect = CGRect(x: 0, y: image.height - shift, width: width, height: rows)
         // Keep only the new strip instead of retaining the entire original frame backing store.
-        guard let crop = image.cropping(to: rect), let context = bitmap(width, shift, colorSpace: image.colorSpace) else { return .noOverlap }
+        guard let crop = image.cropping(to: rect), let context = bitmap(width, rows, colorSpace: image.colorSpace) else { return .noOverlap }
         context.interpolationQuality = .none
-        context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: shift))
+        context.draw(crop, in: CGRect(x: 0, y: 0, width: width, height: rows))
         guard let band = context.makeImage() else { return .noOverlap }
         bands.append(band)
-        height += shift
+        height += rows
         self.previous = signature
-        return .appended(height)
+        return height == maximumHeight ? .limit : .appended(height)
     }
 
     private static func displacement(from previous: Signature, to next: Signature, unchangedError: Double) -> Int? {

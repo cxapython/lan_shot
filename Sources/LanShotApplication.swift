@@ -47,7 +47,7 @@ private final class PinPanel: NSPanel {
     override func cancelOperation(_ sender: Any?) { close() }
 }
 
-private final class HotKey {
+final class HotKey {
     static let signature: OSType = 0x4C534854 // LSHT
     static let options: [(name: String, code: UInt32, modifiers: UInt32)] = [
         ("⌃⇧A", UInt32(kVK_ANSI_A), UInt32(controlKey | shiftKey)),
@@ -56,9 +56,11 @@ private final class HotKey {
     ]
     private var handler: EventHandlerRef?
     private var ref: EventHotKeyRef?
-    let callback: () -> Void
+    private let id: UInt32
+    private let callback: () -> Void
 
-    init(callback: @escaping () -> Void) {
+    init(id: UInt32 = 1, callback: @escaping () -> Void) {
+        self.id = id
         self.callback = callback
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
         InstallEventHandler(GetApplicationEventTarget(), { _, event, data in
@@ -67,16 +69,23 @@ private final class HotKey {
             let status = GetEventParameter(event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID),
                                            nil, MemoryLayout<EventHotKeyID>.size, nil, &id)
             guard status == noErr, id.signature == HotKey.signature else { return OSStatus(eventNotHandledErr) }
-            Unmanaged<HotKey>.fromOpaque(data).takeUnretainedValue().callback()
+            let hotkey = Unmanaged<HotKey>.fromOpaque(data).takeUnretainedValue()
+            guard id.id == hotkey.id else { return OSStatus(eventNotHandledErr) }
+            hotkey.callback()
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), &handler)
     }
 
     func register(_ index: Int) -> Bool {
-        guard handler != nil, Self.options.indices.contains(index) else { return false }
+        guard Self.options.indices.contains(index) else { return false }
         let item = Self.options[index]
+        return register(code: item.code, modifiers: item.modifiers)
+    }
+
+    func register(code: UInt32, modifiers: UInt32) -> Bool {
+        guard handler != nil else { return false }
         var next: EventHotKeyRef?
-        let status = RegisterEventHotKey(item.code, item.modifiers, EventHotKeyID(signature: Self.signature, id: 1),
+        let status = RegisterEventHotKey(code, modifiers, EventHotKeyID(signature: Self.signature, id: id),
                                          GetApplicationEventTarget(), 0, &next)
         guard status == noErr, let next else { return false }
         if let ref { UnregisterEventHotKey(ref) }
@@ -225,6 +234,9 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let applicationMenu = NSMenu(title: "岚截图")
         applicationMenu.addItem(withTitle: "关于岚截图", action: #selector(about), keyEquivalent: "").target = self
         applicationMenu.addItem(.separator())
+        applicationMenu.addItem(withTitle: "屏幕录制权限…", action: #selector(permissionSettings), keyEquivalent: "").target = self
+        applicationMenu.addItem(withTitle: "辅助功能权限…", action: #selector(scrollPermissionSettings), keyEquivalent: "").target = self
+        applicationMenu.addItem(.separator())
         applicationMenu.addItem(withTitle: "退出岚截图", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         main.addItem(applicationItem)
         main.setSubmenu(applicationMenu, for: applicationItem)
@@ -258,7 +270,7 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private func startCapture(delay: Bool) {
         guard !capturePending, !dialogOpen else { return }
         if let rollingCapture {
-            guard rollingCapture.isShowingResult else { return }
+            guard rollingCapture.canStartNewCapture else { return }
             rollingCapture.close()
         }
         if let session { session.hide(); self.session = nil; restoreFocus() }
@@ -287,9 +299,22 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 active.show()
             } catch {
                 capturePending = false
-                if windowWasVisible { showControlWindow() }
-                showAlert("无法截图", error.localizedDescription)
-                restoreFocus()
+                if ScreenGrabber.isPermissionFailure(error) {
+                    previousApp = nil
+                    if !ScreenGrabber.hasPermission {
+                        showControlWindow()
+                    } else {
+                        dialogOpen = true
+                        NSApp.activate(ignoringOtherApps: true)
+                        let response = CapturePermission.screenRecording.makeAlert(retainedImage: false).runModal()
+                        dialogOpen = false
+                        if response == .alertFirstButtonReturn { permissionSettings() }
+                    }
+                } else {
+                    if windowWasVisible { showControlWindow() }
+                    showAlert("无法截图", error.localizedDescription)
+                    restoreFocus()
+                }
             }
         }
     }
@@ -370,10 +395,12 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
             return
         }
         let pixels = display.shot.pixels(selection)
+        guard let initial = display.shot.image.cropping(to: pixels) else { return }
         let source = CGRect(x: pixels.minX / display.shot.scaleX, y: pixels.minY / display.shot.scaleY,
                             width: pixels.width / display.shot.scaleX, height: pixels.height / display.shot.scaleY)
         dismiss()
-        let rolling = LanShotRollingCapture(displayID: id, source: source, pixels: pixels, displayFrame: display.frame) { [weak self] in
+        let rolling = LanShotRollingCapture(displayID: id, source: source, pixels: pixels, displayFrame: display.frame,
+                                            initial: initial) { [weak self] in
             self?.rollingCapture = nil
         }
         rollingCapture = rolling
@@ -461,16 +488,8 @@ final class ShotApp: NSObject, NSApplicationDelegate, NSWindowDelegate {
         }
     }
 
-    @objc private func permissionSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
-            NSWorkspace.shared.open(url)
-        }
-    }
-    @objc private func scrollPermissionSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
-            NSWorkspace.shared.open(url)
-        }
-    }
+    @objc private func permissionSettings() { CapturePermission.screenRecording.openSettings() }
+    @objc private func scrollPermissionSettings() { CapturePermission.accessibility.openSettings() }
     @objc private func about() {
         let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
         showAlert("岚截图 \(version)", "使用 macOS 原生框架取屏、标注、识别与翻译；无需登录。首次翻译可能需要系统下载语言包。")

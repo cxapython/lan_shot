@@ -21,6 +21,10 @@ struct ScreenGrabber {
     static var hasPermission: Bool { CGPreflightScreenCaptureAccess() }
     static func requestPermission() -> Bool { CGRequestScreenCaptureAccess() }
 
+    static func isPermissionFailure(_ error: Error) -> Bool {
+        !hasPermission || (error as? SCStreamError)?.code == .userDeclined
+    }
+
     static func grab() async throws -> [DisplayShot] {
         let screens: [(CGDirectDisplayID, CGRect)] = NSScreen.screens.compactMap { screen in
             guard let n = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber else { return nil }

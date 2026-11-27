@@ -552,7 +552,7 @@ final class CaptureCanvas: NSView, NSTextFieldDelegate {
         _ = outputButton("text.alignleft", label: "提取文本并选取", output: .recognizeAndSelect)
         let translate = outputButton("character.bubble", label: "翻译（macOS 15 或以上）", output: .translate)
         if #unavailable(macOS 15.0) { translate.isEnabled = false }
-        scrollButton = outputButton("arrow.up.and.down", label: "滚动截图（框选至少 80 × 96 点）", output: .scroll)
+        scrollButton = outputButton("arrow.up.and.down", label: "滚动截图（自动滚动，Esc 停止并预览）", output: .scroll)
         _ = outputButton("pin", label: "贴到桌面", output: .pin)
         _ = outputButton("square.and.arrow.down", label: "另存 PNG（⌘S）", output: .save)
         _ = outputButton("xmark", label: "取消（Esc）", output: .cancel)
